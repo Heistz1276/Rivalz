@@ -601,15 +601,12 @@ def cfg_channel_id(gid, key):
 
 
 # ============================================================ manual server link (set while requesting)
-# Where a share link is opened through Roseal. If Roseal's page for share links uses another address, change it
-# here (or set ROSEAL_SHARE_URL in .env). {code} and {type} are filled in for you.
-ROSEAL_SHARE_URL = os.getenv("ROSEAL_SHARE_URL", "").strip() or "https://www.roseal.live/join?code={code}&type={type}"
+# Links we accept when a player pastes one (only the ids are kept; every link we show is a normal Roblox link).
 LINK_HOSTS = {"roblox.com", "www.roblox.com", "web.roblox.com", "roseal.live", "www.roseal.live"}
 JOB_RE = re.compile(r"^[0-9a-fA-F-]{32,40}$")
 CODE_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 SERVER_HELP = (
     "> Paste a Roblox server link. These work:\n"
-    "> - a **Roseal** join link (`roseal.live/join?placeId=...&gameInstanceId=...`)\n"
     "> - a Roblox join link (`roblox.com/games/start?placeId=...&gameInstanceId=...`)\n"
     "> - a **private server** link (`roblox.com/games/ID/name?privateServerLinkCode=...`)\n"
     "> - a Roblox **share** link (`roblox.com/share?code=...&type=ExperienceInvite`)")
@@ -660,21 +657,18 @@ def parse_server_link(raw):
     return None
 
 
-def server_urls(srv):
-    """Returns (roseal_url or None, roblox_url) for a saved server dict."""
+def server_url(srv):
+    """The Roblox join link for a saved server dict, or None."""
     if not srv:
-        return None, None
+        return None
     kind = srv.get("kind")
     if kind == "public":
-        return (f"https://www.roseal.live/join?placeId={srv['place']}&gameInstanceId={srv['job']}",
-                f"https://www.roblox.com/games/start?placeId={srv['place']}&gameInstanceId={srv['job']}")
+        return f"https://www.roblox.com/games/start?placeId={srv['place']}&gameInstanceId={srv['job']}"
     if kind == "private":
-        return None, f"https://www.roblox.com/games/start?placeId={srv['place']}&linkCode={srv['code']}"
+        return f"https://www.roblox.com/games/start?placeId={srv['place']}&linkCode={srv['code']}"
     if kind == "share":
-        stype = srv.get("stype", "ExperienceInvite")
-        roseal = ROSEAL_SHARE_URL.format(code=srv["code"], type=stype)
-        return roseal, f"https://www.roblox.com/share?code={srv['code']}&type={stype}"
-    return None, None
+        return f"https://www.roblox.com/share?code={srv['code']}&type={srv.get('stype', 'ExperienceInvite')}"
+    return None
 
 
 def server_label(srv) -> str:
@@ -1577,7 +1571,7 @@ class ChallengeModal(discord.ui.Modal):
         self.add_item(discord.ui.Label(text="First To", description="How many rounds a player must win first.",
                                        component=self.rounds))
 
-        self.server = discord.ui.TextInput(placeholder="Roseal / Roblox server link", min_length=10, max_length=400)
+        self.server = discord.ui.TextInput(placeholder="Roblox server link", min_length=10, max_length=400)
         self.add_item(discord.ui.Label(text="Server Link", description="Your server link. Your rival joins it from the ticket.",
                                        component=self.server))
 
@@ -1868,13 +1862,11 @@ async def refresh_guild_cards(guild):
 
 
 async def send_spectator_card(interaction, t, entry, already=False):
-    roseal, roblox = server_urls(t.get("server"))
+    roblox = server_url(t.get("server"))
     m = MODES[t["mode"]]
     buttons = [discord.ui.Button(label="Open Ticket", url=ticket_jump(t))]
-    if roseal:
-        buttons.append(discord.ui.Button(label="Open Roseal", url=roseal))
     if roblox:
-        buttons.append(discord.ui.Button(label="Open Roblox Directly", url=roblox))
+        buttons.append(discord.ui.Button(label="Open Roblox", url=roblox))
     top = ["> You are already spectating this match." if already
            else "> You are now a spectator. The ticket is open to you."]
     top.append("> You can watch and use the join links. Everything else is locked.")
@@ -1883,9 +1875,7 @@ async def send_spectator_card(interaction, t, entry, already=False):
         info.append(field("Roblox", entry["roblox_name"]))
     info.append(field("Spectators Watching", spec_count(t)))
     if roblox:
-        how = ["> Tap **Open Roseal** first and pick how to launch Roblox, or use **Open Roblox Directly**."]
-        if not roseal:
-            how = ["> Tap **Open Roblox Directly** to launch Roblox. Roseal is not available for private server links."]
+        how = ["> Tap **Open Roblox** to join the server."]
     else:
         how = ["> This ticket has no server link yet. Ask a fighter to send it in the ticket."]
     view = build_card("Spectator Access", [top, info, how], accent=GREEN, buttons=buttons, timeout=600)
