@@ -539,7 +539,7 @@ class TicketButton(discord.ui.DynamicItem[discord.ui.Button],
         await TICKET_HANDLERS[self.act](interaction, t)
 
 
-# ---------- join (manual server link -> Roseal -> Roblox)
+# ---------- join (manual server link -> Roblox)
 def is_spectator(t, user) -> bool:
     return any(s.get("discord_id") == user.id for s in (t.get("spectators") or []))
 
@@ -560,23 +560,14 @@ async def h_join(interaction, t):
     if t["status"] != "open":
         return await notice(interaction, "Match Ended", "> This match has already ended.")
     srv = t.get("server")
-    roseal, roblox = server_urls(srv)
+    roblox = server_url(srv)
     if not roblox:
         return await notice(interaction, "No Server Link",
                             "> This ticket has no server link (it was opened before links were added). "
                             "Ask the challenger to send their server link in this channel.", accent=GREY)
     host = t["p"][0]
-    buttons = []
-    if roseal:
-        buttons.append(discord.ui.Button(label="Open Roseal", url=roseal))
-    buttons.append(discord.ui.Button(label="Open Roblox Directly", url=roblox))
-    lines = [f"> Server link from **{md(host['roblox_name'])}**."]
-    if roseal:
-        lines += ["> Tap **Open Roseal**. Roseal opens first and lets you pick how to launch Roblox.",
-                  "> If Roseal does not open, use **Open Roblox Directly**."]
-    else:
-        lines += ["> Tap **Open Roblox Directly** to launch Roblox.",
-                  "> Roseal is not available for private server links."]
+    buttons = [discord.ui.Button(label="Open Roblox", url=roblox)]
+    lines = [f"> Server link from **{md(host['roblox_name'])}**.", "> Tap **Open Roblox** to join the server."]
     await interaction.response.send_message(view=build_card(
         "Join Match", [lines, [field("Server Type", server_label(srv))]],
         accent=GREEN, timeout=600, buttons=buttons), ephemeral=True)
@@ -1946,21 +1937,13 @@ async def sqh_join(interaction, st):
     if st["status"] != "open":
         return await notice(interaction, "Match Ended", "> This match has already ended.")
     srv = st.get("server")
-    roseal, roblox = server_urls(srv)
+    roblox = server_url(srv)
     if not roblox:
         return await notice(interaction, "No Server Link", "> This ticket has no server link.", accent=GREY)
     host = next((p for team in st["teams"] for p in team if p["discord_id"] == st["host"]), None)
-    buttons = []
-    if roseal:
-        buttons.append(discord.ui.Button(label="Open Roseal", url=roseal))
-    buttons.append(discord.ui.Button(label="Open Roblox Directly", url=roblox))
+    buttons = [discord.ui.Button(label="Open Roblox", url=roblox)]
     who = f" from **{md(host['roblox_name'])}**" if host else ""
-    lines = [f"> Server link{who}."]
-    if roseal:
-        lines += ["> Tap **Open Roseal**. Roseal opens first and lets you pick how to launch Roblox.",
-                  "> If Roseal does not open, use **Open Roblox Directly**."]
-    else:
-        lines += ["> Tap **Open Roblox Directly** to launch Roblox.", "> Roseal is not available for private server links."]
+    lines = [f"> Server link{who}.", "> Tap **Open Roblox** to join the server."]
     await interaction.response.send_message(view=build_card(
         "Join Match", [lines, [field("Server Type", server_label(srv))]], accent=GREEN, timeout=600, buttons=buttons), ephemeral=True)
 
@@ -2431,7 +2414,7 @@ class SquadModal(discord.ui.Modal):
             self.add_item(discord.ui.Label(text="Pre-add Friends (optional)",
                                            description="They are pinged to join. Everyone else can join the lobby too.", component=self.friends))
 
-        self.server = discord.ui.TextInput(placeholder="Roseal / Roblox server link", min_length=10, max_length=400)
+        self.server = discord.ui.TextInput(placeholder="Roblox server link", min_length=10, max_length=400)
         self.add_item(discord.ui.Label(text="Server Link", description="Your server link. Players join it from the ticket.", component=self.server))
 
     async def on_submit(self, interaction: discord.Interaction):
