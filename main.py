@@ -9,6 +9,33 @@ import rivalz_play as _rz_play
 globals().update({k: v for _m in (_rz_core, _rz_play) for k, v in vars(_m).items() if not k.startswith("__")})
 
 
+# ============================================================ keep-alive web page (Render needs an open port)
+async def start_keepalive():
+    """Tiny web page on $PORT. Render's 'No open ports detected' error goes away, and a free pinger
+    (cron-job.org -> https://YOUR-SERVICE.onrender.com/health every 5-10 minutes) keeps the free instance awake."""
+    from aiohttp import web
+
+    async def alive(_request):
+        return web.Response(text="Rivalz is alive")
+
+    app = web.Application()
+    app.router.add_get("/", alive)
+    app.router.add_get("/health", alive)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
+        print(f"Keep-alive page is up on port {os.getenv('PORT', '10000')}")
+    except OSError as exc:
+        print(f"Could not open the keep-alive port (fine when running on your own PC): {exc!r}")
+
+
+def late_click(error) -> bool:
+    """True for Discord's 'Unknown interaction' (10062): the click reached the bot after Discord's 3 second limit."""
+    err = getattr(error, "original", error)
+    return isinstance(err, discord.NotFound) and getattr(err, "code", None) == 10062
+
+
 # ============================================================ bot
 class GuardedTree(app_commands.CommandTree):
     """Every slash command is owner only, except /ping (it works for everyone, in any server)."""
@@ -50,6 +77,7 @@ class Rivalz(commands.Bot):
         self._ready_once = False
 
     async def setup_hook(self):
+        await start_keepalive()
         self.session = aiohttp.ClientSession()
         self.roblox = RobloxClient(self.session)
         self.add_dynamic_items(ChallengeButton, TicketButton, ReopenButton, OpenGankButton, LbButton, LbPage, LbSelect, LbJump,
@@ -2047,6 +2075,9 @@ bot.tree.add_command(trust_group)
 
 @bot.tree.error
 async def on_tree_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if late_click(error):   # answered after Discord's 3 second limit (the bot was busy or just waking up): nothing to reply to
+        print("A command arrived too late to answer (Unknown interaction) - ignored. Just run it again.")
+        return
     print(f"Command error: {error!r}")
     await safe_reply(interaction, "Something went wrong. Please try again.")
 
@@ -2062,6 +2093,29 @@ def _link_modules():
 
 
 _link_modules()
+
+
+def _harden_buttons():
+    """Buttons clicked while the bot was busy / waking up used to dump a long error. Now they are ignored quietly,
+    and any other button error gets the normal 'Something went wrong' reply."""
+    for cls in (ChallengeButton, TicketButton, ReopenButton, OpenGankButton, LbButton, LbPage, LbSelect, LbJump,
+                SpectateButton, LogSpectatorsButton, RemoveSpectatorButton, SquadLobbyButton, SquadTicketButton,
+                SquadInviteButton):
+        original = cls.callback
+
+        async def callback(self, interaction, _original=original, _name=cls.__name__):
+            try:
+                return await _original(self, interaction)
+            except Exception as exc:
+                if late_click(exc):
+                    print(f"{_name}: the click arrived too late (Unknown interaction) - ignored. Click it again.")
+                    return
+                await self.on_error(interaction, exc)
+
+        cls.callback = callback
+
+
+_harden_buttons()
 
 
 if __name__ == "__main__":
