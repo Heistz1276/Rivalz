@@ -67,7 +67,8 @@ from discord import app_commands  # noqa: E402
 from discord.ext import commands, tasks  # noqa: E402
 from dotenv import load_dotenv  # noqa: E402
 
-load_dotenv()
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(BASE_DIR, ".env"), override=False)
 START_TIME = time.time()
 try:  # changes whenever you upload a new version of ANY of the 3 files -> the bot posts fresh panels/leaderboards
     _hasher = hashlib.sha1()
@@ -110,9 +111,6 @@ LB_RESET_ID = ""   # leaderboard wipe is DISABLED. Nothing is ever reset or dele
 MSG_NOTICE_AT = 10            # the "Match Details" card is posted at the 10th message of a ticket ...
 MSG_NOTICE_REMOVE_AT = 20     # ... and removed again at the 20th message
 LB_MODES = ("duel",)
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
 
 def find_gif() -> str:
     for p in (os.path.join(BASE_DIR, "panel.gif"), os.path.join(BASE_DIR, "assets", "panel.gif")):
