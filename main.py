@@ -1423,6 +1423,12 @@ async def build_guild(guild):
     # Category 1: the 5 base channels
     main = await category("main", "RIVALZ", {})
     await text("panel", "matchmaking", main, read_only, "Start a Duel or Squad Up from here.")
+    if not chs.get("squad_lobby") and SQUAD_LOBBY_CHANNEL_ID:
+        configured_lobby = guild.get_channel(SQUAD_LOBBY_CHANNEL_ID)
+        if isinstance(configured_lobby, discord.TextChannel):
+            chs["squad_lobby"] = configured_lobby.id
+    await text("squad_lobby", "squad-lobby", main, read_only,
+               "Squad Up lobbies and round selections. Use the Join button to fill a team.", move=False)
     await text("results", "results", main, read_only, "Finished match results.")
     await text("log", "match-logs", main, private, "Rivalz ticket logs (staff only).")
     await text("duel_lb", "duel-leaderboard", main, read_only, "Duel leaderboard, ranked by wins.")
