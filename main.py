@@ -3234,10 +3234,170 @@ TRYOUT_HOST_ROLE_ID = env_int("TRYOUT_HOST_ROLE_ID", 1586266655846178937)
 TRYOUT_REGIONS = ("Ind", "SG", "EU", "NA", "SA")   # pings the role named "<region> Tryout Ping"
 TRYOUT_CHANNEL_ID = env_int("TRYOUT_ANNOUNCE_CHANNEL_ID", 1586316466414817332)   # Tryout Anncs
 TRYOUT_COLOUR = 0x5865F2
-TRYOUT_MAX = 20   # participants per tryout (a Discord dropdown holds 25 at most)
+TRYOUT_RESULT_CHANNEL_ID = env_int("TRYOUT_RESULT_CHANNEL_ID", 1586346547480760390)
+TRYOUT_REAPPLY_SECONDS = 7 * 24 * 60 * 60
+TRYOUT_MAX = 10   # participants per tryout
 TRYOUT_RANKS = tuple(f"{n} {tier}" for n in range(1, 4) for tier in ("High", "Medium", "Low", "Weak"))
 _TRYOUT_LOCK = asyncio.Lock()
 _TRYOUT_ROLE_LOCK = asyncio.Lock()
+
+
+def record_tryout_result(gid, uid):
+    records = store.d.setdefault("tryout_last_result", {}).setdefault(str(gid), {})
+    records[str(uid)] = int(time.time())
+
+
+def tryout_next_apply(gid, uid):
+    records = store.d.get("tryout_last_result", {}).get(str(gid), {})
+    last = records.get(str(uid))
+    return int(last) + TRYOUT_REAPPLY_SECONDS if last else 0
+
+
+async def tryout_named_channel(gid, name):
+    guild = bot.get_guild(int(gid))
+    return discord.utils.find(lambda ch: ch.name.lower() == name, guild.text_channels) if guild else None
+
+
+async def tryout_log(t, event, by_id=None):
+    try:
+        chan = await tryout_named_channel(t["guild_id"], "tryout-logs")
+        people = "\n".join(f"> [{md(p['roblox_name'])}]({profile_url(p)}) · <@{p['discord_id']}>"
+                           + (f" · {t['results'][str(p['discord_id'])]}" if str(p["discord_id"]) in t["results"] else "")
+                           for p in t["players"]) or "> No participants"
+        sections = [f"**Host:** <@{t['host']['discord_id']}>\n**Region:** {t['region']}\n"
+                    f"**Participants:** {len(t['players'])}/{TRYOUT_MAX}"]
+        if by_id:
+            sections.append(f"**{event} by:** <@{by_id}> · <t:{int(time.time())}:F>")
+        sections.append(people)
+        buttons = []
+        if event != "Deleted":
+            buttons.append(discord.ui.Button(label="Open Ticket",
+                url=f"https://discord.com/channels/{t['guild_id']}/{t['channel_id']}"))
+        view = build_card(f"Tryout #{t['number']:03d} {event}", sections, accent=GREY, buttons=buttons or None)
+        if chan:
+            await send_to(chan.id, view)
+        else:
+            await send_cfg(t["guild_id"], "log", view)
+    except Exception as exc:
+        print(f"Tryout log failed: {exc!r}")
+
+
+async def publish_tryout_result(t, player, rank, role_id):
+    try:
+        guild = bot.get_guild(t["guild_id"])
+        chan = guild.get_channel(TRYOUT_RESULT_CHANNEL_ID) if guild else None
+        if not isinstance(chan, discord.TextChannel):
+            chan = await tryout_named_channel(t["guild_id"], "tryouts-result")
+        if not chan:
+            print("Tryouts result channel not found.")
+            return
+        view = build_card(f"Tryout #{t['number']:03d} Result", [
+            f"**Player:** <@{player['discord_id']}> · [{md(player['roblox_name'])}]({profile_url(player)})",
+            f"**Updated role:** <@&{role_id}> · **{rank}**",
+            f"**Re-apply:** <t:{tryout_next_apply(t['guild_id'], player['discord_id'])}:R>"
+        ], accent=TRYOUT_COLOUR, buttons=[TryoutReapplyButton(t["guild_id"])])
+        await send_to(chan.id, view)
+    except Exception as exc:
+        print(f"Tryout result announcement failed: {exc!r}")
+
+
+class TryoutReapplyButton(discord.ui.DynamicItem[discord.ui.Button],
+                          template=r"rv:try:reapply:(?P<gid>\d+)"):
+    def __init__(self, gid):
+        super().__init__(discord.ui.Button(label="Re-Apply", style=discord.ButtonStyle.primary,
+                                           custom_id=f"rv:try:reapply:{gid}"))
+        self.gid = int(gid)
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match, /):
+        return cls(int(match["gid"]))
+
+    async def callback(self, interaction):
+        if not interaction.guild or interaction.guild.id != self.gid:
+            return await safe_reply(interaction, "Use this button in the original server.")
+        if not await guard(interaction, self.gid):
+            return
+        next_at = tryout_next_apply(self.gid, interaction.user.id)
+        if not next_at:
+            return await notice(interaction, "No Previous Result", "> Join an open tryout from Tryout Anncs first.")
+        if next_at > time.time():
+            return await notice(interaction, "Re-Apply Later", f"> You can re-apply <t:{next_at}:R>.")
+        tickets = [t for t in tryout_tickets().values() if t["guild_id"] == self.gid
+                   and t["status"] == "open" and len(t["players"]) < TRYOUT_MAX
+                   and t["host"]["discord_id"] != interaction.user.id
+                   and not any(p["discord_id"] == interaction.user.id for p in t["players"])]
+        if not tickets:
+            return await notice(interaction, "No Open Tryouts", "> Check Tryout Anncs when a host opens a new tryout.")
+        view = discord.ui.View(timeout=300)
+        view.add_item(TryoutReapplySelect(tickets[:25]))
+        await interaction.response.send_message("Choose an open tryout to re-apply.", view=view, ephemeral=True)
+
+
+class TryoutReapplySelect(discord.ui.Select):
+    def __init__(self, tickets):
+        super().__init__(placeholder="Choose a tryout", options=[
+            discord.SelectOption(label=f"{t['region']} Tryout #{t['number']:03d}", value=str(t["channel_id"]))
+            for t in tickets])
+
+    async def callback(self, interaction):
+        t = tryout_tickets().get(self.values[0])
+        if not t or not interaction.guild or t["guild_id"] != interaction.guild.id or t["status"] != "open":
+            return await notice(interaction, "Tryout Closed", "> Choose another open tryout.")
+        next_at = tryout_next_apply(t["guild_id"], interaction.user.id)
+        if next_at > time.time():
+            return await notice(interaction, "Re-Apply Later", f"> You can re-apply <t:{next_at}:R>.")
+        saved = (roblox_of(interaction.user.id) or {}).get("roblox_name")
+        await interaction.response.send_modal(TryoutNameModal(t["channel_id"], saved))
+
+
+class SquadReopenButton(discord.ui.DynamicItem[discord.ui.Button],
+                        template=r"rv:sqreopen:(?P<key>[0-9a-f]{8})"):
+    def __init__(self, key):
+        super().__init__(discord.ui.Button(label="Re-Open Ticket", style=discord.ButtonStyle.primary,
+                                           custom_id=f"rv:sqreopen:{key}"))
+        self.key = key
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match, /):
+        return cls(match["key"])
+
+    async def callback(self, interaction):
+        a = store.d.get("squad_archive", {}).get(self.key)
+        if not a or not interaction.guild or a["guild_id"] != interaction.guild.id:
+            return await notice(interaction, "Not Available", "> This squad ticket is no longer available.")
+        if not await guard(interaction, a["guild_id"]):
+            return
+        if not squad_can_act(a, interaction.user):
+            return await notice(interaction, "Not Allowed", "> Only match participants or staff can re-open this ticket.")
+        if a.get("reopened"):
+            return await notice(interaction, "Already Re-Opened", "> This ticket has already been re-opened.")
+        a["reopened"] = True
+        store.save()
+        await interaction.response.defer(ephemeral=True)
+        lobby = {"id": a["lobby"], "size": a["size"], "pick": a["pick"], "rounds": a["rounds"],
+                 "server": a.get("server"), "host": a["host"]}
+        try:
+            channel, _ = await create_squad_ticket(interaction.guild, lobby, a["teams"],
+                                                   captains=a.get("captains"), number=a["number"])
+        except Exception as exc:
+            a["reopened"] = False
+            store.save()
+            print(f"Could not reopen squad ticket: {exc!r}")
+            return await notice(interaction, "Re-Open Failed", "> Check that all players are still in the server.")
+        if a.get("result_url"):
+            await delete_result_message(a["result_url"])
+        a["reopened_by"] = interaction.user.id
+        store.save()
+        try:
+            await interaction.message.edit(view=build_card(
+                f"Squad Up-ticket #{a['number']:03d} Deleted", [
+                    f"**Deleted by:** <@{a['deleted_by']}>\n**Re-opened by:** <@{interaction.user.id}>"],
+                accent=GREY, buttons=[discord.ui.Button(label="Open Ticket", url=channel.jump_url)]),
+                allowed_mentions=NO_PING)
+        except discord.HTTPException:
+            pass
+        await interaction.followup.send(f"Ticket re-opened: {channel.mention}", ephemeral=True)
+
 
 
 def tryout_ping_role(guild, region):
@@ -3276,7 +3436,8 @@ async def tryout_player(user_id, rb) -> dict:
             "avatar": avatars.get(rb["roblox_id"])}
 
 
-TRYOUT_GIF = find_asset("tryout.gif")   # the banner on every Tryout ticket
+TRYOUT_GIF = find_asset("tryout.gif")   # Tryout ticket banner
+TRYOUT_ANNOUNCE_GIF = find_asset("tryout-anncs.gif")   # Tryout Anncs banner
 _TRYOUT_DRAW_LOCK = asyncio.Lock()
 
 
@@ -3348,7 +3509,7 @@ def tryout_view(t):
     c.add_item(discord.ui.TextDisplay(f"## Tryout Ticket #{t['number']:03d}"))
     if t.get("banner"):
         gallery = discord.ui.MediaGallery()
-        gallery.add_item(media="attachment://tryout.gif")
+        gallery.add_item(media="attachment://tryout-ticket.gif")
         c.add_item(gallery)
     host_link = f"[{md(host['roblox_name'])}]({profile_url(host)}) | <@{host['discord_id']}>"
     if t.get("panel"):
@@ -3417,14 +3578,45 @@ def tryout_announce_view(t):
     c = discord.ui.Container(accent_colour=TRYOUT_COLOUR if is_open else GREY)
     c.add_item(discord.ui.TextDisplay(f"## {t.get('region', '')} Tryout #{t['number']:03d} "
                                       + ("Is Open" if is_open else "Closed")))
+    if t.get("announce_banner"):
+        gallery = discord.ui.MediaGallery()
+        gallery.add_item(media="attachment://tryout-anncs.gif")
+        c.add_item(gallery)
     c.add_item(discord.ui.Separator())
     c.add_item(discord.ui.TextDisplay(
         f"> **Host:** <@{t['host']['discord_id']}>\n> **Region:** `{t.get('region', '-')}`\n"
         f"> **Duration:** `{t['minutes']} minutes`\n> **Started:** <t:{t['created']}:R>"))
-    if is_open:
+    players = t["players"]
+    slots = max(0, TRYOUT_MAX - len(players))
+    listing = "\n".join(
+        f"> [{md(p['roblox_name'])}]({profile_url(p)}) · <@{p['discord_id']}>"
+        for p in players
+    ) or "> Waiting for players to join."
+    c.add_item(discord.ui.TextDisplay(
+        f"### Participants `{len(players)}/{TRYOUT_MAX}`\n{listing}\n**Slots left:** `{slots}`"))
+    if is_open and slots:
         add_buttons(c, [TryoutButton("join", t["channel_id"])])
+    elif is_open:
+        c.add_item(discord.ui.TextDisplay("-# This tryout is full."))
     view.add_item(c)
     return view
+
+
+async def refresh_tryout_announce(t):
+    if not t.get("announce_channel") or not t.get("announce_msg"):
+        return
+    try:
+        channel = await get_channel_safe(t["announce_channel"])
+        if not channel:
+            return
+        message = await channel.fetch_message(t["announce_msg"])
+        attachments = [a for a in message.attachments if a.filename != "tryout.gif"]
+        if TRYOUT_ANNOUNCE_GIF and not any(a.filename == "tryout-anncs.gif" for a in attachments):
+            attachments.append(discord.File(TRYOUT_ANNOUNCE_GIF, filename="tryout-anncs.gif"))
+        t["announce_banner"] = bool(TRYOUT_ANNOUNCE_GIF)
+        await message.edit(view=tryout_announce_view(t), attachments=attachments, allowed_mentions=NO_PING)
+    except discord.HTTPException as exc:
+        print(f"Could not refresh tryout announcement: {exc!r}")
 
 
 async def refresh_tryout(t):
@@ -3434,9 +3626,13 @@ async def refresh_tryout(t):
             message = await channel.fetch_message(t["message_id"])
             panel = await tryout_info_file(t)
             t["panel"] = panel is not None
-            kept = [f for f in message.attachments if f.filename != "tryout_info.png"]
+            kept = [f for f in message.attachments if f.filename not in ("tryout_info.png", "tryout.gif")]
+            if TRYOUT_GIF and not any(f.filename == "tryout-ticket.gif" for f in kept):
+                kept.append(discord.File(TRYOUT_GIF, filename="tryout-ticket.gif"))
+            t["banner"] = bool(TRYOUT_GIF)
             await message.edit(view=tryout_view(t), attachments=kept + ([panel] if panel else []),
                                allowed_mentions=NO_PING)
+            await refresh_tryout_announce(t)
     except discord.HTTPException as exc:
         print(f"Could not refresh the tryout ticket: {exc!r}")
 
@@ -3477,7 +3673,7 @@ async def create_tryout(guild, host, server, minutes, region):
         t["banner"] = bool(TRYOUT_GIF)
         panel = await tryout_info_file(t)
         t["panel"] = panel is not None
-        files = [discord.File(TRYOUT_GIF, filename="tryout.gif")] if t["banner"] else []
+        files = [discord.File(TRYOUT_GIF, filename="tryout-ticket.gif")] if t["banner"] else []
         files += [panel] if panel else []
         msg = await channel.send(view=tryout_view(t), files=files, allowed_mentions=discord.AllowedMentions(
             everyone=False, roles=False, users=True))
@@ -3496,12 +3692,15 @@ async def create_tryout(guild, host, server, minutes, region):
     chan = guild.get_channel(TRYOUT_CHANNEL_ID)
     if chan:
         try:
-            sent = await chan.send(view=tryout_announce_view(t), allowed_mentions=discord.AllowedMentions(
+            t["announce_banner"] = bool(TRYOUT_ANNOUNCE_GIF)
+            media = {"file": discord.File(TRYOUT_ANNOUNCE_GIF, filename="tryout-anncs.gif")} if TRYOUT_ANNOUNCE_GIF else {}
+            sent = await chan.send(view=tryout_announce_view(t), **media, allowed_mentions=discord.AllowedMentions(
                 everyone=False, users=False, roles=[discord.Object(id=t["ping_role"])] if t["ping_role"] else False))
             t["announce_channel"], t["announce_msg"] = chan.id, sent.id
             store.save()
         except discord.HTTPException as exc:
             print(f"Could not announce the tryout: {exc!r}")
+    await tryout_log(t, "Opened")
     return channel, t
 
 
@@ -3572,6 +3771,9 @@ async def add_tryout_player(interaction, cid: int):
         joined = any(p["discord_id"] == user.id for p in t["players"])
         if not joined and len(t["players"]) >= TRYOUT_MAX:
             return await notice(interaction, "Tryout Full", "> There are no slots left.", accent=GREY)
+        next_at = tryout_next_apply(t["guild_id"], user.id)
+        if not joined and next_at > time.time():
+            return await notice(interaction, "Re-Apply Later", f"> You can re-apply <t:{next_at}:R>.")
         channel = interaction.guild.get_channel(cid)
         vc = interaction.guild.get_channel(t["vc_id"]) if t.get("vc_id") else None
         if not channel:
@@ -3646,7 +3848,11 @@ class TryoutResultModal(discord.ui.Modal):
             return await notice(interaction, "Role Failed",
                                 "> Is the player still here? My role must be above the rank roles.")
         t["results"][str(uid)] = rank
+        record_tryout_result(t["guild_id"], uid)
         store.save()
+        player = next((p for p in t["players"] if p["discord_id"] == uid), None)
+        if player:
+            await publish_tryout_result(t, player, rank, roles[rank].id)
         await refresh_tryout(t)
         left = sum(1 for p in t["players"] if str(p["discord_id"]) not in t["results"])
         await interaction.followup.send(f"Saved: <@{uid}> is **{rank}**. {left} participant(s) left.",
@@ -3715,6 +3921,7 @@ class TryoutButton(discord.ui.DynamicItem[discord.ui.Button],
             store.save()
             await interaction.response.defer()
             await refresh_tryout(t)
+            await tryout_log(t, "Closed", by_id=user.id)
             if t.get("announce_msg"):
                 chan = await get_channel_safe(t["announce_channel"])
                 if chan:
@@ -3743,6 +3950,7 @@ class TryoutButton(discord.ui.DynamicItem[discord.ui.Button],
         await interaction.response.send_message("Deleting this tryout in 5 seconds.")
         archive = store.d.setdefault("tryout_archive", [])
         archive.append(dict(t))
+        await tryout_log(t, "Deleted", by_id=user.id)
         del archive[:-300]
         tryout_tickets().pop(str(self.cid), None)
         store.save()
@@ -4271,10 +4479,13 @@ async def sq_say(L, title, text, accent, top_text=None, buttons=None):
         print(f"Could not post the squad announcement: {exc!r}")
 
 
-async def create_squad_ticket(guild: discord.Guild, L, teams, captains=None):
-    store.d["counters"]["squad"] = store.d["counters"].get("squad", 0) + 1
-    n = store.d["counters"]["squad"]
-    store.save()
+async def create_squad_ticket(guild: discord.Guild, L, teams, captains=None, number=None):
+    if number is None:
+        store.d["counters"]["squad"] = store.d["counters"].get("squad", 0) + 1
+        n = store.d["counters"]["squad"]
+        store.save()
+    else:
+        n = number
     name, vc_name = f"squad-{n:03d}", f"Squad {n:03d}"
 
     cfg_g = gcfg(guild.id)
@@ -4378,7 +4589,7 @@ async def create_squad_ticket(guild: discord.Guild, L, teams, captains=None):
     return channel, st
 
 
-async def squad_log(st, what: str, deleted_by=None):
+async def squad_log(st, what: str, deleted_by=None, archive_key=None):
     """Post squad activity to its own log channel, falling back to the main log."""
     try:
         fields = [field("Format", squad_format(st["size"])), field("Teams", SQUAD_PICK[st["pick"]]),
@@ -4396,6 +4607,8 @@ async def squad_log(st, what: str, deleted_by=None):
                             [f"> <@{v['discord_id']}> (`@{esc(v['roblox_name'])}`)" for v in team])
         buttons = [] if what == "Deleted" else [
             discord.ui.Button(label="More Info", url=f"https://discord.com/channels/{st['guild_id']}/{st['channel_id']}")]
+        if what == "Deleted" and archive_key:
+            buttons.append(SquadReopenButton(archive_key))
         channel_key = "squad_log" if cfg_channel_id(st["guild_id"], "squad_log") else "log"
         await send_cfg(st["guild_id"], channel_key, build_card(
             f"Squad Up-ticket #{st['number']:03d} {what}", sections,
@@ -4805,12 +5018,13 @@ async def sqh_delete(interaction, st):
     guild = interaction.guild
     archived = dict(st, deleted_by=interaction.user.id, deleted_at=int(time.time()))
     archive = store.d.setdefault("squad_archive", {})
-    archive[uuid.uuid4().hex[:8]] = archived
+    archive_key = uuid.uuid4().hex[:8]
+    archive[archive_key] = archived
     while len(archive) > 300:
         archive.pop(next(iter(archive)))
     squad_tickets().pop(str(st["channel_id"]), None)
     store.save()
-    await squad_log(archived, "Deleted", deleted_by=interaction.user.id)
+    await squad_log(archived, "Deleted", deleted_by=interaction.user.id, archive_key=archive_key)
     await asyncio.sleep(5)
     if st.get("vc_id"):
         vc = guild.get_channel(st["vc_id"])
@@ -4857,7 +5071,10 @@ async def post_squad_result(st):
         print(f"Could not draw the squad result banner: {exc!r}")
         banner = None
     try:
-        await send_cfg(st["guild_id"], "results", squad_result_view(st, order, winner, bool(banner)), file=banner)
+        message = await send_cfg(st["guild_id"], "results", squad_result_view(st, order, winner, bool(banner)), file=banner)
+        if message:
+            st["result_url"] = message.jump_url
+            store.save()
     except Exception as exc:
         print(f"Could not post the squad result: {exc!r}")
 
@@ -5421,7 +5638,8 @@ class Rivalz(commands.Bot):
         self.roblox = RobloxClient(self.session)
         self.add_dynamic_items(ChallengeButton, TicketButton, ReopenButton, OpenGankButton, LbButton, LbPage, LbSelect, LbJump,
                                SpectateButton, LogSpectatorsButton, RemoveSpectatorButton,
-                               SquadLobbyButton, SquadTicketButton, SquadInviteButton, TryoutButton)
+                               SquadLobbyButton, SquadTicketButton, SquadInviteButton, TryoutButton,
+                               TryoutReapplyButton, SquadReopenButton)
         self.add_view(PanelView())   # keeps the panel working after a restart
         await self.tree.sync()
         expiry_loop.start()
@@ -5507,8 +5725,13 @@ class Rivalz(commands.Bot):
     async def on_guild_channel_delete(self, channel):
         if squad_tickets().pop(str(getattr(channel, "id", 0)), None) is not None:   # a squad ticket removed by hand
             store.save()
-        if tryout_tickets().pop(str(getattr(channel, "id", 0)), None) is not None:
+        removed_tryout = tryout_tickets().pop(str(getattr(channel, "id", 0)), None)
+        if removed_tryout is not None:
+            store.d.setdefault("tryout_archive", []).append(dict(removed_tryout))
+            del store.d["tryout_archive"][:-300]
             store.save()
+            await tryout_log(removed_tryout, "Deleted manually")
+            await refresh_tryout_announce(dict(removed_tryout, status="ended"))
         t = store.d["tickets"].get(str(getattr(channel, "id", 0)))
         if t and t.get("ongoing_msg"):  # a ticket removed by hand: take its live card down too
             await clear_ongoing(t)
