@@ -2488,19 +2488,24 @@ async def open_channels(message, name: str):
 
 
 async def do_update(guild) -> list:
-    """Same as /update, for 'R update'. Never removes anything."""
+    """Repair missing resources, then refresh existing content."""
     perms = guild.me.guild_permissions
     if not (perms.manage_channels and perms.manage_roles):
         return ["Rivalz needs Manage Channels and Manage Roles first."]
-    created, kept = await build_guild(guild)
-    await post_panel(guild)
-    tickets, cards = await refresh_guild_cards(guild)
-    try:
-        await bot.tree.sync()
-    except discord.HTTPException:
-        pass
-    return [f"Updated: panel and leaderboards reposted, {tickets} ticket card(s) refreshed, {cards} new live card(s), "
-            f"{len(created)} channel(s) created."]
+    added, issues, checked = await reconcile_server(guild)
+    lines = [f"Checked {checked} existing items; created {len(added)} missing items."]
+    lines.extend(f"Created: {item}" for item in added)
+    lines.extend(f"Needs attention: {item}" for item in issues)
+    for label, task in (("Matchmaking panel", lambda: post_panel(guild)),
+                        ("Ticket cards and leaderboards", lambda: refresh_guild_cards(guild)),
+                        ("Slash commands", lambda: bot.tree.sync())):
+        try:
+            await task()
+            lines.append(f"{label} refreshed.")
+        except Exception as exc:
+            print(f"{label} update failed: {exc!r}")
+            lines.append(f"Could not refresh {label}.")
+    return lines
 
 
 def trust_add(uid: int) -> bool:
@@ -7195,6 +7200,12 @@ async def build_guild(guild):
 
     # Category 1: the 5 base channels
     main = await category("main", "RIVALZ", {})
+    # Restore the configured/legacy streak channel before optional setup steps.
+    legacy_streaks = guild.get_channel(LEGACY["streaks"])
+    if not chs.get("streaks") and isinstance(legacy_streaks, discord.TextChannel):
+        chs["streaks"] = legacy_streaks.id
+    await text("streaks", "streaks", main, read_only,
+               "Win streak announcements: 10, 15, 20 wins in a row and every 5 after.", move=False)
     await text("panel", "matchmaking", main, read_only, "Start a Duel or Squad Up from here.")
     if not chs.get("squad_lobby") and SQUAD_LOBBY_CHANNEL_ID:
         configured_lobby = guild.get_channel(SQUAD_LOBBY_CHANNEL_ID)
@@ -7228,8 +7239,6 @@ async def build_guild(guild):
     # Ongoing-Ping: the channel that announces live matches + the role that gets pinged for them
     adopt_legacy_extras(guild)  # your original server keeps its existing channel and role
     await text("ongoing", "ongoing-ping", main, read_only, "Live Duels. Join as a spectator to watch.", move=False)
-    # Streak announcements (10, 15, 20 ... wins in a row). Your original server keeps its own streaks channel.
-    await text("streaks", "streaks", main, read_only, "Win streak announcements: 10, 15, 20 wins in a row and every 5 after.", move=False)
     roles = cfg["role"]
     orole = guild.get_role(roles["ongoing"]) if roles.get("ongoing") else None
     if orole:
@@ -7240,21 +7249,14 @@ async def build_guild(guild):
                 pass
         kept.append(f"Role {orole.mention}")
     else:
-        orole = await guild.create_role(name="Ongoing Ping", mentionable=True, reason="Rivalz /build")
-        roles["ongoing"] = orole.id
-        created.append(f"Role {orole.mention}")
+        try:
+            orole = await guild.create_role(name="Ongoing Ping", mentionable=True, reason="Rivalz /build")
+            roles["ongoing"] = orole.id
+            created.append(f"Role {orole.mention}")
+        except discord.HTTPException as exc:
+            created.append(f"Could not create Ongoing Ping (Discord code {exc.code})")
     # Category 2: tickets (every Duel ticket is created in here)
     await category("tickets", "TICKETS", private)
-    # An old LEADERBOARDS category from the previous layout is removed once it is empty
-    old_lb = guild.get_channel(cats["lb"]) if cats.get("lb") else None
-    if isinstance(old_lb, discord.CategoryChannel):
-        if not old_lb.channels:
-            try:
-                await old_lb.delete(reason="Rivalz /build: leaderboards now live in the main category")
-                created.append("Removed the empty old LEADERBOARDS category")
-            except discord.HTTPException:
-                pass
-    cats.pop("lb", None)
     store.save()
     return created, kept
 
@@ -7573,19 +7575,117 @@ async def pings_cmd(interaction: discord.Interaction):
 
 
 async def build_tryout_extras(guild, created, kept):
-    try:
-        await ensure_rank_roles(guild)
-        kept.append("Tryout rank roles checked")
-    except discord.HTTPException as exc:
-        created.append(f"Could not finish Tryout rank roles: {exc.code}")
-    for name in [*(f"{region} Tryout Ping" for region in TRYOUT_REGIONS), "Duel Ping", "Squad Up Ping"]:
-        if discord.utils.find(lambda r: r.name.casefold() == name.casefold(), guild.roles):
+    # Each role is independent, so a failed creation does not skip the rest.
+    names = [*TRYOUT_RANKS, *(f"{region} Tryout Ping" for region in TRYOUT_REGIONS),
+             "Duel Ping", "Squad Up Ping"]
+    for name in names:
+        role = discord.utils.find(lambda r: r.name.casefold() == name.casefold(), guild.roles)
+        if role:
+            kept.append(f"Role {role.name}")
             continue
         try:
-            role = await guild.create_role(name=name, reason="Rivalz Tryout notifications")
+            role = await guild.create_role(name=name, reason="Rivalz setup")
             created.append(f"Role {role.name}")
         except discord.HTTPException as exc:
-            created.append(f"Could not create {name}: {exc.code}")
+            created.append(f"Could not create {name} (Discord code {exc.code})")
+
+    host = guild.get_role(TRYOUT_HOST_ROLE_ID)
+    if not host:
+        host = discord.utils.find(lambda r: r.name.casefold() == "tryout host", guild.roles)
+        if not host:
+            try:
+                host = await guild.create_role(name="Tryout Host", reason="Rivalz setup")
+                created.append(f"Role {host.name}")
+            except discord.HTTPException as exc:
+                created.append(f"Could not create Tryout Host (Discord code {exc.code})")
+        if host and host.id != TRYOUT_HOST_ROLE_ID:
+            kept.append("Tryout Host exists, but the bot still uses its configured host role ID")
+    else:
+        kept.append(f"Role {host.name}")
+
+
+async def reconcile_server(guild):
+    """Fill missing resources in this guild and separate failures from creations."""
+    created, kept, issues = [], [], []
+    try:
+        new, existing = await build_guild(guild)
+        created.extend(new)
+        kept.extend(existing)
+    except Exception as exc:
+        print(f"Channel setup failed in {guild.id}: {exc!r}")
+        issues.append("Could not finish channels and categories")
+    try:
+        await build_tryout_extras(guild, created, kept)
+    except Exception as exc:
+        print(f"Role setup failed in {guild.id}: {exc!r}")
+        issues.append("Could not finish Tryout and notification roles")
+    added = []
+    for item in created:
+        (issues if item.startswith("Could not") else added).append(item)
+    issues.extend(item for item in kept if item.startswith("Tryout Host exists"))
+    store.save()
+    return added, issues, len(kept)
+
+
+RIVALZ_UPDATE_SECTIONS = (
+    ("Tryouts", "NEW FEATURE", (
+        "Host Tryouts with a Roblox server link, region and duration.",
+        "Up to 10 participants, with live slots in Tryout Anncs.",
+        "Assign 1–3 High, Medium, Low or Weak ranks.",
+        "Results, event logs and weekly re-application are included.",
+        "Only the host can end a Tryout.",
+    )),
+    ("Squad Up", "IMPROVED", (
+        "Winning teams appear first in result banners.",
+        "Dedicated results and Re-Open buttons in deletion logs.",
+        "Lobby messages are removed when tickets end.",
+        "Compact result banners and refreshable spectator scoreboards.",
+    )),
+    ("Ticket tools", "IMPROVED", (
+        "Edit your Roblox username, server link and match settings.",
+        "Tryouts use duration instead of rounds.",
+        "Use /spectate for Tryout and Squad Up scoreboards.",
+        "Fixed duplicate Duel acceptance and the intermittent Challenge Closed message.",
+        "Updated Duel and Tryout animated banners.",
+    )),
+    ("Pings & profiles", "IMPROVED", (
+        "Choose Duel, Squad Up and regional Tryout roles with /pings.",
+        "/member-stats now shows the latest Tryout rank.",
+        "Participant names link to their Roblox profiles.",
+    )),
+)
+
+
+def rivalz_update_view():
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.TextDisplay("## Rivalz - V2.0"))
+    gallery = discord.ui.MediaGallery()
+    gallery.add_item(media="attachment://rivalz-update-banner-large.png")
+    view.add_item(gallery)
+    view.add_item(discord.ui.TextDisplay(
+        "**Major release: Matchmaking upgraded.** Tryouts are here, and Squad Up has been refreshed."))
+    view.add_item(discord.ui.Separator())
+    for title, tag, lines in RIVALZ_UPDATE_SECTIONS:
+        body = "\n".join(f"> • {line}" for line in lines)
+        view.add_item(discord.ui.TextDisplay(f"### {title} `{tag}`\n{body}"))
+    view.add_item(discord.ui.TextDisplay("-# RIVALZ / RELEASE NOTES"))
+    return view
+
+
+@bot.tree.command(name="po", description="Post the Rivalz V2.0 update announcement.")
+@app_commands.guild_only()
+async def post_update_cmd(interaction: discord.Interaction):
+    if not is_owner(interaction.user):
+        return await interaction.response.send_message("Developer only.", ephemeral=True)
+    banner = find_asset("rivalz-update-banner-large.png")
+    if not banner:
+        return await interaction.response.send_message(
+            "Place rivalz-update-banner-large.png beside main.py first.", ephemeral=True)
+    await interaction.response.send_message(
+        view=rivalz_update_view(),
+        file=discord.File(banner, filename="rivalz-update-banner-large.png"),
+        allowed_mentions=NO_PING,
+    )
 
 
 @bot.tree.command(name="ping", description="Check that Rivalz is online and how fast it responds.")
@@ -7648,14 +7748,7 @@ async def build(interaction: discord.Interaction):
     if not (perms.manage_channels and perms.manage_roles):
         return await notice(interaction, "Missing Permission",
                             "> Rivalz needs **Manage Channels** and **Manage Roles** (it sets the private/read-only channel permissions). Give the bot those, then run `/build` again.")
-    try:
-        created, kept = await build_guild(guild)
-    except discord.HTTPException as exc:
-        print(f"Build failed: {exc!r}")
-        return await notice(interaction, "Build Failed",
-                            f"> Discord refused one of the channels: `{exc.status} / {exc.code}: {exc.text}`\n"
-                            "> Check that Rivalz has **Manage Channels**, **Manage Roles**, **View Channel**, **Send Messages**, **Embed Links** and **Attach Files**, then run `/build` again.")
-    await build_tryout_extras(guild, created, kept)
+    added, issues, checked = await reconcile_server(guild)
     await ensure_readme(guild)
     for label, task in (("Matchmaking panel", lambda: post_panel(guild)),
                         ("Leaderboards", lambda: refresh_leaderboards(guild, repost=True))):
@@ -7663,126 +7756,13 @@ async def build(interaction: discord.Interaction):
             await task()
         except Exception as exc:
             print(f"{label} refresh failed: {exc!r}")
-            created.append(f"Could not refresh {label}")
-    sections = [["> Rivalz build finished. Check the lists below for details."]]
-    if created:
-        sections.append(["**Created**"] + [f"> {x}" for x in created])
-    if kept:
-        sections.append(["**Already there**"] + [f"> {x}" for x in kept])
-    await interaction.followup.send(view=build_card("Build Complete", sections, accent=GREEN), ephemeral=True)
-
-
-DEAUTH_KEEP_LEGACY = True   # your original server's hand-made channels (LEGACY ids) are never deleted by /deauthorize
-
-
-async def deauthorize_guild(guild) -> list:
-    """Deletes everything Rivalz made in this server (tickets, voice channels, the /build channels and categories,
-    the Ongoing Ping role), forgets the server's setup and leaves it. Leaderboard scores are NOT touched."""
-    cfg = store.d["guilds"].get(str(guild.id)) or {}
-    keep = set(LEGACY.values()) if DEAUTH_KEEP_LEGACY else set()
-    removed, failed, skipped = 0, 0, 0
-
-    async def kill(obj):
-        nonlocal removed, failed, skipped
-        if obj is None:
-            return
-        if obj.id in keep:
-            skipped += 1
-            return
-        try:
-            await obj.delete(reason="Rivalz /deauthorize")
-            removed += 1
-        except discord.NotFound:
-            pass
-        except discord.HTTPException as exc:
-            failed += 1
-            print(f"Deauthorize: could not delete {getattr(obj, 'name', obj)}: {exc!r}")
-
-    # 1) tickets and their voice channels (and the live "ongoing" cards)
-    mine = [(cid, t) for cid, t in list(store.d["tickets"].items()) if t.get("guild_id") == guild.id]
-    for cid, t in mine:
-        try:
-            await clear_ongoing(t)
-        except Exception:
-            pass
-        await kill(guild.get_channel(t.get("channel_id") or 0))
-        if t.get("vc_id"):
-            await kill(guild.get_channel(t["vc_id"]))
-    # 2) the channels from /build, then the categories (after their channels are gone)
-    for cid in list((cfg.get("ch") or {}).values()):
-        await kill(guild.get_channel(cid))
-    for cid in list((cfg.get("cat") or {}).values()):
-        cat = guild.get_channel(cid)
-        if isinstance(cat, discord.CategoryChannel):
-            for child in list(cat.channels):      # tickets/voice channels that were created inside the category
-                if child.id not in keep:
-                    await kill(child)
-            await kill(cat)
-    # 3) the Ongoing Ping role
-    rid = (cfg.get("role") or {}).get("ongoing")
-    if rid and rid != LEGACY["ongoing_role"]:
-        await kill(guild.get_role(rid))
-    elif rid:
-        skipped += 1
-    # 4) forget this server (leaderboard matches stay: they are global and kept in their own table)
-    for cid, _t in mine:
-        store.d["tickets"].pop(cid, None)
-    for c in store.d["challenges"].values():
-        if c.get("guild_id") == guild.id and c.get("status") == "pending":
-            c["status"] = "expired"
-    store.d["guilds"].pop(str(guild.id), None)
-    store.save()
-    ENV_AUTH_GUILDS.discard(guild.id)
-    sync_auth_backup()
-    summary = [f"Removed {removed} channel(s), categories or roles from {guild.name}."]
-    if failed:
-        summary.append(f"{failed} could not be deleted (check the bot's Manage Channels / Manage Roles permission).")
-    if skipped:
-        summary.append(f"{skipped} original-server item(s) were kept on purpose.")
-    summary.append("Leaderboard scores were not touched.")
-    return summary
-
-
-class DeauthorizeConfirm(discord.ui.View):
-    def __init__(self, guild_id: int):
-        super().__init__(timeout=60)
-        self.guild_id = guild_id
-        self.used = False
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if not is_owner(interaction.user):
-            await interaction.response.send_message("Owner only.", ephemeral=True)
-            return False
-        return True
-
-    @discord.ui.button(label="Remove everything and leave", style=discord.ButtonStyle.danger)
-    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.used:
-            return
-        self.used = True
-        for item in self.children:
-            item.disabled = True
-        await interaction.response.edit_message(content="Removing everything, then leaving...", view=self)
-        guild = bot.get_guild(self.guild_id)
-        if not guild:
-            return
-        name = guild.name
-        summary = await deauthorize_guild(guild)
-        text = "\n".join(f"> {x}" for x in summary) + f"\n> Rivalz is leaving **{name}** now."
-        try:
-            await interaction.edit_original_response(content=text, view=None)   # fails if this channel was deleted
-        except discord.HTTPException:
-            pass
-        await tell_owner(text)
-        try:
-            await guild.leave()
-        except discord.HTTPException as exc:
-            print(f"Deauthorize: could not leave {name}: {exc!r}")
-
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.used = True
-        await interaction.response.edit_message(content="Cancelled. Nothing was removed.", view=None)
+            issues.append(f"Could not refresh {label}")
+    sections = [f"> Checked {checked} existing items. Created {len(added)} missing items."]
+    if added:
+        sections.append(["**Created**"] + [f"> {x}" for x in added])
+    if issues:
+        sections.append(["**Needs attention**"] + [f"> {x}" for x in issues])
+    await interaction.followup.send(view=build_card("Build Report", sections, accent=RED if issues else GREEN), ephemeral=True)
 
 
 @bot.tree.command(name="deauthorize", description="Owner only: delete every channel Rivalz created in this server, then leave it.")
@@ -7946,25 +7926,8 @@ async def update_cmd(interaction: discord.Interaction):
     if not (perms.manage_channels and perms.manage_roles):
         return await notice(interaction, "Missing Permission",
                             "> Rivalz needs **Manage Channels** and **Manage Roles**. Give the bot those, then run `/update` again.")
-    try:
-        created, kept = await build_guild(guild)  # only fills what is missing, never deletes channels or roles
-    except discord.HTTPException as exc:
-        print(f"Update failed: {exc!r}")
-        return await notice(interaction, "Update Failed", f"> Discord refused one step: `{exc.status} / {exc.code}: {exc.text}`")
-    await post_panel(guild)
-    tickets, cards = await refresh_guild_cards(guild)
-    try:
-        await bot.tree.sync()
-        synced = "Slash commands synced."
-    except discord.HTTPException as exc:
-        print(f"Command sync failed: {exc!r}")
-        synced = "Slash commands could not be synced right now (they sync again on restart)."
-    sections = [["> Rivalz is up to date in this server. Nothing was removed, all data is kept."],
-                [f"> Panel, leaderboards and `{tickets}` ticket card(s) refreshed.",
-                 f"> New live cards posted: `{cards}`.", f"> {synced}"]]
-    if created:
-        sections.append(["**Created**"] + [f"> {x}" for x in created])
-    await interaction.followup.send(view=build_card("Update Complete", sections, accent=GREEN), ephemeral=True)
+    lines = await do_update(guild)
+    await interaction.followup.send(view=build_card("Update Report", [lines], accent=GREEN), ephemeral=True)
 
 
 @bot.tree.command(name="help", description="See what Rivalz can do.")
