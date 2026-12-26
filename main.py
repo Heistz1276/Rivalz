@@ -3627,6 +3627,13 @@ async def create_squad_ticket(guild: discord.Guild, L, teams, captains=None):
     except discord.HTTPException as exc:
         print(f"Could not create the squad voice channel (give the bot Connect and Speak): {exc!r}")
 
+    try:
+        ids = [p["roblox_id"] for team in teams for p in team]
+        avatars = await bot.roblox.avatars(ids)
+        teams = [[dict(p, avatar=avatars.get(p["roblox_id"])) for p in team] for team in teams]
+    except Exception as exc:
+        print(f"Could not load squad thumbnails: {exc!r}")
+
     st = {
         "lobby": L["id"], "guild_id": guild.id, "channel_id": channel.id, "vc_id": vc.id if vc else None,
         "number": n, "name": name, "size": L["size"], "pick": L["pick"], "rounds": L["rounds"], "server": L.get("server"),
@@ -3666,16 +3673,28 @@ async def create_squad_ticket(guild: discord.Guild, L, teams, captains=None):
     return channel, st
 
 
-async def squad_log(st, what: str):
+async def squad_log(st, what: str, deleted_by=None):
+    """Post squad activity to its own log channel, falling back to the main log."""
     try:
-        await send_cfg(st["guild_id"], "log", build_card(
-            f"Squad #{st['number']:03d} {what}",
-            [[field("Format", squad_format(st["size"])), field("Teams", SQUAD_PICK[st["pick"]]),
-              field("Rounds", rounds_text(st["rounds"])),
-              f"**Result:** `{esc(squad_result_text(st))}`" if what != "Opened" else f"**Opened:** <t:{st['created']}:F>"],
-             [f"-# Ticket: <#{st['channel_id']}>"]],
-            accent=SQUAD_COLOUR,
-            buttons=[discord.ui.Button(label="More Info", url=f"https://discord.com/channels/{st['guild_id']}/{st['channel_id']}")]))
+        fields = [field("Format", squad_format(st["size"])), field("Teams", SQUAD_PICK[st["pick"]]),
+                  field("Rounds", rounds_text(st["rounds"]))]
+        if what == "Opened":
+            fields.append(f"**Opened:** <t:{int(st['created'])}:F>")
+        else:
+            fields.append(f"**Result:** `{esc(squad_result_text(st))}`")
+        if deleted_by:
+            fields.append(f"**Deleted by:** <@{deleted_by}>")
+            fields.append(f"**Deleted:** <t:{int(st.get('deleted_at') or time.time())}:F>")
+        sections = [fields]
+        for i, team in enumerate(st["teams"]):
+            sections.append([f"**{SQUAD_TEAMS[i]}**"] +
+                            [f"> <@{v['discord_id']}> (`@{esc(v['roblox_name'])}`)" for v in team])
+        buttons = [] if what == "Deleted" else [
+            discord.ui.Button(label="More Info", url=f"https://discord.com/channels/{st['guild_id']}/{st['channel_id']}")]
+        channel_key = "squad_log" if cfg_channel_id(st["guild_id"], "squad_log") else "log"
+        await send_cfg(st["guild_id"], channel_key, build_card(
+            f"Squad Up-ticket #{st['number']:03d} {what}", sections,
+            accent=GREY if what == "Deleted" else SQUAD_COLOUR, buttons=buttons or None))
     except Exception as exc:
         print(f"Squad log failed: {exc!r}")
 
@@ -3713,59 +3732,60 @@ def squad_result_text(st) -> str:
 
 
 def squad_ticket_view(st, ping=False):
+    """Use the Duel card's title, banner, player sections and match details."""
     status = st["status"]
     view = discord.ui.LayoutView(timeout=None)
     if ping:
         view.add_item(discord.ui.TextDisplay(" ".join(f"<@{p['discord_id']}>" for team in st["teams"] for p in team)))
     c = discord.ui.Container(accent_colour=SQUAD_COLOUR if status == "open" else GREY)
-    c.add_item(discord.ui.TextDisplay(f"## Squad Ticket #{st['number']:03d} | {squad_format(st['size'])}"))
-    if st.get("banner"):   # squad_banner.jpg, attached when the ticket was opened
+    c.add_item(discord.ui.TextDisplay(f"## Squad Up Ticket #{st['number']:03d} | {squad_format(st['size'])}"))
+    if st.get("banner"):
         gallery = discord.ui.MediaGallery()
         gallery.add_item(media="attachment://squad_banner.jpg")
         c.add_item(gallery)
-    caps = st.get("captains")
-    c.add_item(discord.ui.Separator())
-    blocks = []
+    caps = st.get("captains") or [None, None]
     for i, team in enumerate(st["teams"]):
-        ordered = sorted(team, key=lambda p, i=i: not (caps and p["discord_id"] == caps[i]))   # captain at the top
-        lines = [f"### {SQUAD_TEAMS[i]}"]
+        ordered = sorted(team, key=lambda p: p["discord_id"] != caps[i])
+        lines = [f"{'🔴' if i == 0 else '🔵'} **{SQUAD_TEAMS[i]}**"]
         for p in ordered:
-            tag = " **(Captain)**" if caps and p["discord_id"] == caps[i] else ""
-            lines.append(f"> <@{p['discord_id']}> - [{md(p['roblox_name'])}]({profile_url(p)}){tag}")
-        blocks.append("\n".join(lines))
-    c.add_item(discord.ui.TextDisplay("\n\n".join(blocks)))
-
+            captain = " **(Captain)**" if p["discord_id"] == caps[i] else ""
+            lines.append(f"> [{md(p.get('roblox_display') or p['roblox_name'])}]({profile_url(p)}) "
+                         f"(`@{esc(p['roblox_name'])}`) | <@{p['discord_id']}>{captain}")
+        c.add_item(discord.ui.Separator())
+        body = discord.ui.TextDisplay("\n".join(lines))
+        avatar = ordered[0].get("avatar") if ordered else None
+        if avatar:
+            c.add_item(discord.ui.Section(body, accessory=discord.ui.Thumbnail(avatar)))
+        else:
+            c.add_item(body)
     info = ("### Match Info\n"
-            f"> **Mode:** `Squad {squad_format(st['size'])}`\n"
+            f"> **Mode:** `Squad Up {squad_format(st['size'])}`\n"
             f"> **Teams:** `{SQUAD_PICK[st['pick']]}`\n"
             f"> **Rounds:** `{rounds_text(st['rounds'])}`\n"
-            f"> **Status:** `{STATUS_TEXT.get(status, status.title())}`\n")
-    if status == "open":
-        info += f"> **Live Timer:** <t:{int(st['created'])}:R>\n> **Opened:** <t:{int(st['created'])}:t>"
-    else:
-        info += f"> **Duration:** `{fmt_duration((st.get('ended_at') or time.time()) - st['created'])}`"
+            f"> **Status:** `{STATUS_TEXT.get(status, status.title())}`")
     if st.get("server"):
         info += f"\n> **Server:** `{server_label(st['server'])} set`"
-    if st.get("vc_id"):
-        info += f"\n> **Voice:** <#{st['vc_id']}>"
     c.add_item(discord.ui.Separator())
-    vcu = f"https://discord.com/channels/{st['guild_id']}/{st['vc_id']}" if st.get("vc_id") else None
-    if vcu:   # Join VC sits on the right of Match Info
-        c.add_item(discord.ui.Section(discord.ui.TextDisplay(info), accessory=discord.ui.Button(label="Join VC", url=vcu)))
-    else:
-        c.add_item(discord.ui.TextDisplay(info))
+    c.add_item(discord.ui.TextDisplay(info))
     c.add_item(discord.ui.TextDisplay(f"### Scoreboard\n> {squad_scoreboard(st)}"))
     if status != "open":
         c.add_item(discord.ui.Separator())
         c.add_item(discord.ui.TextDisplay(f"### Result\n> `{esc(squad_result_text(st))}`"))
-    c.add_item(discord.ui.Separator())
-    c.add_item(discord.ui.TextDisplay(f"-# Squad opened by <@{st['host']}> | {SQUAD_PICK[st['pick']]} | {STATUS_TEXT.get(status, status.title())}"))
-
-    if status == "open":   # Add Score: Team A, Add Score: Team B, Join, Profiles, End
-        buttons = [SquadTicketButton("s0"), SquadTicketButton("s1"), SquadTicketButton("join"),
-                   SquadTicketButton("prof"), SquadTicketButton("end")]
+    timeline = (f"**Live Timer:** <t:{int(st['created'])}:R>  |  **Opened:** <t:{int(st['created'])}:t>"
+                if status == "open" else
+                f"**Duration:** `{fmt_duration((st.get('ended_at') or time.time()) - st['created'])}`")
+    if st.get("vc_id"):
+        timeline += f"\n**Voice:** <#{st['vc_id']}>"
+        url = f"https://discord.com/channels/{st['guild_id']}/{st['vc_id']}"
+        c.add_item(discord.ui.Section(discord.ui.TextDisplay(timeline),
+                                      accessory=discord.ui.Button(label="Join VC", url=url)))
     else:
-        buttons = [SquadTicketButton("prof"), SquadTicketButton("delete")]
+        c.add_item(discord.ui.TextDisplay(timeline))
+    c.add_item(discord.ui.Separator())
+    c.add_item(discord.ui.TextDisplay(f"-# Ticket opened by <@{st['host']}> | Squad Up | {STATUS_TEXT.get(status, status.title())}"))
+    buttons = ([SquadTicketButton("s0"), SquadTicketButton("s1"), SquadTicketButton("join"),
+                SquadTicketButton("prof"), SquadTicketButton("end")] if status == "open"
+               else [SquadTicketButton("prof"), SquadTicketButton("delete")])
     add_buttons(c, buttons)
     view.add_item(c)
     return view
@@ -3894,8 +3914,10 @@ def render_squad_banner(left: dict, right: dict) -> bytes:
     cx, cy = W // 2, H // 2 + 50
     d.ellipse((cx - 62, cy - 62, cx + 62, cy + 62), fill=(9, 12, 28, 255), outline=(255, 255, 255, 255), width=6)
     d.text((cx, cy), "VS", font=lb_font("bold", 58), fill=(255, 190, 40, 255), anchor="mm")
+    sizes = {1: (1200, 480), 2: (1200, 540), 3: (1400, 720), 4: (1500, 810), 5: (1600, 900)}
+    img = img.convert("RGB").resize(sizes.get(n, (1600, 900)), Image.LANCZOS)
     out = io.BytesIO()
-    img.convert("RGB").save(out, "JPEG", quality=92)
+    img.save(out, "JPEG", quality=92)
     return out.getvalue()
 
 
@@ -4076,8 +4098,14 @@ async def sqh_delete(interaction, st):
     await interaction.response.send_message(view=build_card(
         "Ticket Deleting", ["> This ticket and its voice channel will be removed in `5` seconds."], accent=GREY))
     guild = interaction.guild
+    archived = dict(st, deleted_by=interaction.user.id, deleted_at=int(time.time()))
+    archive = store.d.setdefault("squad_archive", {})
+    archive[uuid.uuid4().hex[:8]] = archived
+    while len(archive) > 300:
+        archive.pop(next(iter(archive)))
     squad_tickets().pop(str(st["channel_id"]), None)
     store.save()
+    await squad_log(archived, "Deleted", deleted_by=interaction.user.id)
     await asyncio.sleep(5)
     if st.get("vc_id"):
         vc = guild.get_channel(st["vc_id"])
@@ -6031,6 +6059,7 @@ async def build_guild(guild):
                "Squad Up lobbies and round selections. Use the Join button to fill a team.", move=False)
     await text("results", "results", main, read_only, "Finished match results.")
     await text("log", "match-logs", main, private, "Rivalz ticket logs (staff only).")
+    await text("squad_log", "squad-logs", main, private, "Squad Up ticket logs.", move=False)
     await text("duel_lb", "duel-leaderboard", main, read_only, "Duel leaderboard, ranked by wins.")
     # Ongoing-Ping: the channel that announces live matches + the role that gets pinged for them
     adopt_legacy_extras(guild)  # your original server keeps its existing channel and role
