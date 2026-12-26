@@ -3195,7 +3195,6 @@ PANEL_INTRO = "> Challenge a rival to a **Duel** or team up with **Squad Up**. P
 PANEL_MODES = (
     "**Duel** `Competitive` A match with a winner and a loser.\n"
     "**Squad Up** `Team` 2v2, 3v3, 5v5 or custom. Pick the teams yourself or let the bot split a lobby fairly.\n"
-    "**Tryouts** `Ranking` A host tests players and gives each one a rank.\n"
     "**Format** `First to` Pick first to 1, 3, 5 or your own number. The first player to reach it wins."
 )
 PANEL_HOW = (
@@ -3230,523 +3229,352 @@ class HelpButton(discord.ui.Button):
 
 
 # ============================================================ Tryouts
-TRYOUT_HOST_ROLE_ID = env_int("TRYOUT_HOST_ROLE_ID", 1586266655846178937)
-TRYOUT_PING_ROLE_ID = env_int("TRYOUT_PING_ROLE_ID", 1586268837865717840)
-TRYOUT_CHANNEL_ID = env_int("TRYOUT_ANNOUNCE_CHANNEL_ID")   # empty = the ongoing-ping channel
-TRYOUT_COLOUR = 0x5865F2
-TRYOUT_MAX = 20   # participants per tryout (a Discord dropdown holds 25 at most)
-TRYOUT_RANKS = tuple(f"{n} {tier}" for n in range(1, 6) for tier in ("High", "Medium", "Low", "Weak"))
-_TRYOUT_LOCK = asyncio.Lock()
-_TRYOUT_ROLE_LOCK = asyncio.Lock()
+# /tryout -> host form (username, server link, duration, region ping) -> private tryout ticket + announcement in the
+# tryout channel -> players press Join and enter their Roblox username -> host assigns a role to every participant
+# -> once everyone has a role, the ticket gets a Delete Ticket button.
+
+TRYOUT_ANNOUNCE_CHANNEL = 1586316466414817332
+TRYOUT_REGIONS = {k: f"{k} Tryout Ping" for k in ("Ind", "SG", "EU", "NA", "SA")}
+TRYOUT_RANK_LABELS = tuple(f"{n} {tier}" for tier in ("High", "Medium", "Low", "Weak") for n in range(1, 4))
+TRYOUT_MAX_PLAYERS = 20
+TRYOUT_PER_PAGE = 6          # Discord allows 40 components per message, so the list is paged
 
 
-def tryout_tickets() -> dict:
-    return store.d.setdefault("tryout_tickets", {})
+def tryout_server_data(guild_id):
+    servers = store.d.setdefault("tryout_servers", {})
+    data = servers.setdefault(str(guild_id), {})
+    data.setdefault("counter", 0)
+    data.setdefault("tickets", {})
+    return data
 
 
-def is_tryout_host(user) -> bool:
-    return is_owner(user) or any(r.id == TRYOUT_HOST_ROLE_ID for r in getattr(user, "roles", []))
+def tryout_get(guild_id, number):
+    t = tryout_server_data(guild_id)["tickets"].get(str(number))
+    return t if t and "participants" in t else None
 
 
-def can_run_tryout(t, user) -> bool:
-    return user.id == t["host"]["discord_id"] or is_staff(user)
+def tryout_is_open(t) -> bool:
+    return (t["status"] == "open" and time.time() < t["closes"]
+            and len(t["participants"]) < TRYOUT_MAX_PLAYERS)
 
 
-async def ensure_rank_roles(guild) -> dict:
-    """Creates any missing rank role (1 High ... 5 Weak) and returns {name: role}."""
-    async with _TRYOUT_ROLE_LOCK:
-        have = {r.name.lower(): r for r in guild.roles}
-        roles = {}
-        for name in TRYOUT_RANKS:
-            role = have.get(name.lower())
-            if role is None:
-                role = await guild.create_role(name=name, reason="Rivalz tryout ranks")
-            roles[name] = role
-        return roles
+def tryout_can_manage(t, user) -> bool:
+    return user.id == t["host_id"] or is_staff(user)
 
 
-async def tryout_player(user_id, rb) -> dict:
-    avatars = await bot.roblox.avatars([rb["roblox_id"]])
-    return {"discord_id": user_id, "roblox_id": rb["roblox_id"], "roblox_name": rb["roblox_name"],
-            "roblox_display": rb.get("roblox_display") or rb["roblox_name"],
-            "avatar": avatars.get(rb["roblox_id"])}
+def tryout_all_assigned(t) -> bool:
+    return all(str(p["discord_id"]) in t["results"] for p in t["participants"])
 
 
-TRYOUT_GIF = find_asset("tryout.gif")   # the banner on every Tryout ticket
-_TRYOUT_DRAW_LOCK = asyncio.Lock()
+def tryout_person(title, profile, discord_id, extra=""):
+    """Avatar + blue name that opens the Roblox profile."""
+    text = (f"{title}[{md(profile.get('roblox_display') or profile['roblox_name'])}]({profile_url(profile)})\n"
+            f"`@{esc(profile['roblox_name'])}` | <@{discord_id}>{extra}")
+    if profile.get("avatar"):
+        return discord.ui.Section(discord.ui.TextDisplay(text), accessory=discord.ui.Thumbnail(profile["avatar"]))
+    return discord.ui.TextDisplay(text)
 
 
-def render_tryout_info(t, host_pic, pictures):
-    """Two cards: host + details on the left, participants on the right."""
-    from PIL import Image, ImageDraw
-    players = t["players"]
-    cols = 1 if len(players) <= 4 else 2
-    rows = max(1, math.ceil(len(players) / cols))
-    height = max(540, 96 + rows * 108)
-    im = Image.new("RGB", (1200, height), (45, 47, 51))
-    d = ImageDraw.Draw(im)
-    for box in ((0, 0, 489, height - 1), (505, 0, 1199, height - 1)):
-        d.rounded_rectangle(box, radius=22, fill=(33, 35, 38))
-
-    def label(x, y, value, size, colour, width, weight="medium"):
-        font, value = _fit_text(d, str(value), weight, size, width, min_size=14)
-        d.text((x, y), value, font=font, fill=colour)
-
-    def face(x, y, size, data, name):
-        pic = _rounded_avatar(data, size, size // 8, name, (67, 81, 113))
-        im.paste(pic, (x, y), pic)
-
-    host = t["host"]
-    d.rounded_rectangle((24, 22, 118, 56), radius=16, fill=(88, 101, 242))
-    label(43, 25, "Host", 20, (255, 255, 255), 70, "bold")
-    face(24, 74, 150, host_pic, host["roblox_name"])
-    label(192, 90, host["roblox_display"], 31, (245, 245, 247), 280, "bold")
-    label(192, 138, "@" + host["roblox_name"], 23, (60, 185, 245), 280)
-    label(192, 178, "Discord ID: " + str(host["discord_id"]), 18, (173, 178, 190), 280)
-    d.line((24, 252, 466, 252), fill=(70, 73, 78), width=2)
-    label(24, 272, "Tryout Info", 30, (245, 245, 247), 440, "bold")
-    details = [("Duration", f"{t['minutes']} minutes"), ("Status", STATUS_TEXT[t["status"]]),
-               ("Server", server_label(t["server"]) + " set"), ("Players", f"{len(players)} of {TRYOUT_MAX}")]
-    for i, (key, val) in enumerate(details):
-        label(24, 332 + i * 47, key, 23, (169, 175, 185), 150, "bold")
-        label(192, 332 + i * 47, val, 23, (239, 240, 243), 280)
-
-    label(529, 22, "Participants", 30, (245, 245, 247), 440, "bold")
-    if not players:
-        label(529, 92, "Waiting for players to join.", 23, (169, 175, 185), 600)
-    width = 660 // cols
-    for i, p in enumerate(players):
-        col, row = i % cols, i // cols
-        x, y = 529 + col * width, 84 + row * 108
-        face(x, y, 92, pictures[i], p["roblox_name"])
-        text_x, room = x + 108, width - 120
-        label(text_x, y + 6, p["roblox_display"], 24, (245, 245, 247), room, "bold")
-        label(text_x, y + 39, "@" + p["roblox_name"], 19, (60, 185, 245), room)
+def tryout_view(t, kind, page=0, ping_role=None):
+    """kind: 'announce' (public, Join) or 'ticket' (host controls)."""
+    people = t["participants"]
+    pages = max(1, math.ceil(len(people) / TRYOUT_PER_PAGE))
+    page = max(0, min(page, pages - 1))
+    view = discord.ui.LayoutView(timeout=None)
+    role_id = ping_role or t.get("region_role")
+    if kind == "announce" and role_id:
+        view.add_item(discord.ui.TextDisplay(f"<@&{role_id}>"))
+    c = discord.ui.Container(accent_colour=0x5865F2)
+    c.add_item(discord.ui.TextDisplay(f"## {t['region']} Tryout #{t['number']:03d}"))
+    c.add_item(discord.ui.Separator())
+    c.add_item(tryout_person("**Host**\n", t["profile"], t["host_id"]))
+    c.add_item(discord.ui.Separator())
+    status = "Open" if tryout_is_open(t) else ("Full" if len(people) >= TRYOUT_MAX_PLAYERS else "Closed")
+    info = (f"### Tryout Info\n> **Status:** `{status}`\n> **Region:** `{t['region']}`\n"
+            f"> **Players:** `{len(people)} of {TRYOUT_MAX_PLAYERS}`\n> **Server:** `{server_label(t['server'])} set`")
+    if status == "Open":
+        info += f"\n> **Joining closes:** <t:{t['closes']}:R>"
+    c.add_item(discord.ui.TextDisplay(info))
+    c.add_item(discord.ui.Separator())
+    c.add_item(discord.ui.TextDisplay("### Participants" + (f" ({page + 1}/{pages})" if pages > 1 else "")
+                                      + ("" if people else "\nWaiting for players to join.")))
+    for p in people[page * TRYOUT_PER_PAGE:(page + 1) * TRYOUT_PER_PAGE]:
         rank = t["results"].get(str(p["discord_id"]))
-        label(text_x, y + 66, rank or "No result yet", 18, (246, 212, 66) if rank else (130, 136, 148), room)
-    out = io.BytesIO()
-    im.save(out, "PNG", optimize=True)
-    return out.getvalue()
+        c.add_item(tryout_person("", p, p["discord_id"], f"\nRole: **{rank}**" if rank else ""))
 
-
-async def tryout_info_file(t):
-    try:
-        async def picture(p):
-            url = p.get("avatar")
-            if not url:
-                return None
-            if url not in _DUEL_AVATAR_CACHE:
-                try:
-                    data = await asyncio.wait_for(download_bytes(url, 5_000_000), timeout=4)
-                except asyncio.TimeoutError:
-                    data = None
-                if not data:
-                    return None
-                if len(_DUEL_AVATAR_CACHE) >= 128:
-                    _DUEL_AVATAR_CACHE.pop(next(iter(_DUEL_AVATAR_CACHE)))
-                _DUEL_AVATAR_CACHE[url] = data
-            return _DUEL_AVATAR_CACHE[url]
-
-        host_pic, *pictures = await asyncio.gather(*(picture(p) for p in [t["host"]] + t["players"]))
-        data = await asyncio.to_thread(render_tryout_info, t, host_pic, pictures)
-        return discord.File(io.BytesIO(data), filename="tryout_info.png")
-    except Exception as exc:
-        print(f"Could not render the tryout panel: {exc!r}")
-        return None
-
-
-def tryout_view(t):
-    host, is_open = t["host"], t["status"] == "open"
-    view = discord.ui.LayoutView(timeout=None)
-    c = discord.ui.Container(accent_colour=TRYOUT_COLOUR if is_open else GREY)
-    c.add_item(discord.ui.TextDisplay(f"## Tryout Ticket #{t['number']:03d}"))
-    if t.get("banner"):
-        gallery = discord.ui.MediaGallery()
-        gallery.add_item(media="attachment://tryout.gif")
-        c.add_item(gallery)
-    if t.get("panel"):
-        gallery = discord.ui.MediaGallery()
-        gallery.add_item(media="attachment://tryout_info.png")
-        c.add_item(gallery)
-        links = [f"[{md(p['roblox_name'])}]({profile_url(p)}) | <@{p['discord_id']}>" for p in [host] + t["players"]]
-        c.add_item(discord.ui.TextDisplay("  •  ".join(links)))
-    else:                       # plain text layout if the picture could not be drawn
-        c.add_item(discord.ui.Separator())
-        body = discord.ui.TextDisplay(
-            f"**Tryout Host**\n### [{md(host['roblox_display'])}]({profile_url(host)})\n"
-            f"[@{md(host['roblox_name'])}]({profile_url(host)}) | <@{host['discord_id']}>")
-        if host.get("avatar"):
-            c.add_item(discord.ui.Section(body, accessory=discord.ui.Thumbnail(host["avatar"])))
-        else:
-            c.add_item(body)
-        c.add_item(discord.ui.Separator())
-        c.add_item(discord.ui.TextDisplay(
-            f"### Tryout Info\n> **Duration:** `{t['minutes']} minutes`\n"
-            f"> **Status:** `{STATUS_TEXT[t['status']]}`\n> **Server:** `{server_label(t['server'])} set`"))
-        lines = [f"### Participants `{len(t['players'])}/{TRYOUT_MAX}`"]
-        for p in t["players"]:
-            rank = t["results"].get(str(p["discord_id"]))
-            lines.append(f"> <@{p['discord_id']}> (`@{esc(p['roblox_name'])}`)" + (f" - **{rank}**" if rank else ""))
-        if not t["players"]:
-            lines.append("> Waiting for players to join.")
-        c.add_item(discord.ui.Separator())
-        c.add_item(discord.ui.TextDisplay("\n".join(lines)))
-    if is_open:
-        timeline = (f"**Live Timer:** <t:{t['created']}:R>  |  "
-                    f"**Scheduled End:** <t:{t['created'] + t['minutes'] * 60}:t>")
+    gid, num = t["guild_id"], t["number"]
+    row = discord.ui.ActionRow()
+    if kind == "announce":
+        row.add_item(TryoutButton("join", gid, num, label="Join", style=discord.ButtonStyle.success,
+                                  disabled=status != "Open"))
     else:
-        timeline = f"**Duration:** `{fmt_duration(t['ended_at'] - t['created'])}`"
-    c.add_item(discord.ui.Separator())
-    if t.get("vc_id"):
-        timeline += f"\n**Voice:** <#{t['vc_id']}>"
-        url = f"https://discord.com/channels/{t['guild_id']}/{t['vc_id']}"
-        c.add_item(discord.ui.Section(discord.ui.TextDisplay(timeline),
-                                      accessory=discord.ui.Button(label="Join VC", url=url)))
-    else:
-        c.add_item(discord.ui.TextDisplay(timeline))
-    cid = t["channel_id"]
-    if is_open:
-        buttons = [TryoutButton("server", cid), TryoutButton("prof", cid), TryoutButton("end", cid)]
-    else:
-        buttons = [TryoutButton("result", cid), TryoutButton("prof", cid), TryoutButton("delete", cid)]
-    add_buttons(c, buttons)
+        row.add_item(TryoutButton("assign", gid, num, label="Assign Role", style=discord.ButtonStyle.primary,
+                                  disabled=not people))
+        row.add_item(TryoutButton("close", gid, num, label="Close Joining", style=discord.ButtonStyle.secondary,
+                                  disabled=t["status"] != "open"))
+    if pages > 1:
+        act = "pa" if kind == "announce" else "pt"
+        row.add_item(TryoutButton(act, gid, num, page - 1, label="Previous", disabled=page == 0))
+        row.add_item(TryoutButton(act, gid, num, page + 1, label="Next", disabled=page == pages - 1))
+    c.add_item(row)
     view.add_item(c)
     return view
 
 
-def tryout_announce_view(t):
-    is_open = t["status"] == "open"
-    view = discord.ui.LayoutView(timeout=None)
-    if is_open:
-        view.add_item(discord.ui.TextDisplay(f"<@&{TRYOUT_PING_ROLE_ID}>"))
-    c = discord.ui.Container(accent_colour=TRYOUT_COLOUR if is_open else GREY)
-    c.add_item(discord.ui.TextDisplay(f"## Tryout #{t['number']:03d} " + ("Is Open" if is_open else "Closed")))
-    c.add_item(discord.ui.Separator())
-    c.add_item(discord.ui.TextDisplay(
-        f"> **Host:** <@{t['host']['discord_id']}>\n> **Duration:** `{t['minutes']} minutes`\n"
-        f"> **Started:** <t:{t['created']}:R>"))
-    if is_open:
-        add_buttons(c, [TryoutButton("join", t["channel_id"])])
-    view.add_item(c)
-    return view
-
-
-async def refresh_tryout(t):
-    try:
-        async with _TRYOUT_DRAW_LOCK:
-            channel = bot.get_channel(t["channel_id"]) or await bot.fetch_channel(t["channel_id"])
-            message = await channel.fetch_message(t["message_id"])
-            panel = await tryout_info_file(t)
-            t["panel"] = panel is not None
-            kept = [f for f in message.attachments if f.filename != "tryout_info.png"]
-            await message.edit(view=tryout_view(t), attachments=kept + ([panel] if panel else []),
-                               allowed_mentions=NO_PING)
-    except discord.HTTPException as exc:
-        print(f"Could not refresh the tryout ticket: {exc!r}")
-
-
-async def create_tryout(guild, host, server, minutes):
-    store.d["counters"]["tryout"] = store.d["counters"].get("tryout", 0) + 1
-    n = store.d["counters"]["tryout"]
-    store.save()
-    cat_id = gcfg(guild.id)["cat"].get("tickets")
-    category = guild.get_channel(cat_id) if cat_id else None
-    member = guild.get_member(host["discord_id"]) or await guild.fetch_member(host["discord_id"])
-    staff = guild.get_role(STAFF_ROLE_ID) if STAFF_ROLE_ID else None
-    hidden = discord.PermissionOverwrite(view_channel=False)
-    text_ow = {guild.default_role: hidden,
-               guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True,
-                                                     embed_links=True, read_message_history=True, attach_files=True)}
-    voice_ow = {guild.default_role: hidden,
-                guild.me: discord.PermissionOverwrite(view_channel=True, connect=True, speak=True, manage_channels=True)}
-    for who in (member, staff):
-        if who:
-            text_ow[who] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
-                                                       read_message_history=True, attach_files=True)
-            voice_ow[who] = discord.PermissionOverwrite(view_channel=True, connect=True, speak=True)
-    channel = vc = None
-    try:
-        channel = await guild.create_text_channel(f"tryout-{n:03d}", category=category, overwrites=text_ow,
-                                                  reason="Rivalz tryout ticket")
+async def tryout_refresh(t):
+    for kind, ch_key, msg_key in (("announce", "announce_channel", "announce_msg"), ("ticket", "channel_id", "message_id")):
         try:
-            vc = await guild.create_voice_channel(f"Tryout {n:03d}", category=category, overwrites=voice_ow,
-                                                  reason="Rivalz tryout voice channel")
+            channel = await get_channel_safe(t[ch_key])
+            if channel:
+                await channel.get_partial_message(t[msg_key]).edit(view=tryout_view(t, kind), allowed_mentions=NO_PING)
         except discord.HTTPException as exc:
-            print(f"Could not create the tryout voice channel: {exc!r}")
-        t = {"number": n, "guild_id": guild.id, "channel_id": channel.id, "vc_id": vc.id if vc else None,
-             "host": host, "server": server, "minutes": minutes, "created": int(time.time()), "ended_at": None,
-             "status": "open", "players": [], "results": {}, "message_id": None,
-             "announce_channel": None, "announce_msg": None}
-        t["banner"] = bool(TRYOUT_GIF)
-        panel = await tryout_info_file(t)
-        t["panel"] = panel is not None
-        files = [discord.File(TRYOUT_GIF, filename="tryout.gif")] if t["banner"] else []
-        files += [panel] if panel else []
-        msg = await channel.send(view=tryout_view(t), files=files, allowed_mentions=discord.AllowedMentions(
-            everyone=False, roles=False, users=True))
-    except Exception:
-        for made in (channel, vc):
-            if made:
-                try:
-                    await made.delete(reason="Rivalz tryout failed")
-                except discord.HTTPException:
-                    pass
-        raise
-    t["message_id"] = msg.id
-    tryout_tickets()[str(channel.id)] = t
-    store.save()
-
-    target = TRYOUT_CHANNEL_ID if TRYOUT_CHANNEL_ID and guild.get_channel(TRYOUT_CHANNEL_ID) \
-        else cfg_channel_id(guild.id, "ongoing")
-    chan = await get_channel_safe(target) if target else None
-    if chan:
-        try:
-            sent = await chan.send(view=tryout_announce_view(t), allowed_mentions=discord.AllowedMentions(
-                everyone=False, users=False, roles=[discord.Object(id=TRYOUT_PING_ROLE_ID)]))
-            t["announce_channel"], t["announce_msg"] = chan.id, sent.id
-            store.save()
-        except discord.HTTPException as exc:
-            print(f"Could not announce the tryout: {exc!r}")
-    return channel, t
+            print(f"Could not refresh tryout card: {exc!r}")
 
 
-class TryoutSetupModal(discord.ui.Modal):
-    def __init__(self, prof: dict):
-        super().__init__(title="Tryout Setup", timeout=600)
-        self.username = discord.ui.TextInput(default=prof.get("roblox_name") or None, min_length=3, max_length=20)
-        self.server = discord.ui.TextInput(placeholder="Roblox server link", min_length=10, max_length=400)
-        self.duration = discord.ui.TextInput(default="30", min_length=1, max_length=4)
-        self.add_item(discord.ui.Label(text="Roblox Username", component=self.username))
-        self.add_item(discord.ui.Label(text="Server Link", component=self.server))
-        self.add_item(discord.ui.Label(text="Duration (minutes)", component=self.duration))
-
-    async def on_submit(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-        if not is_tryout_host(interaction.user):
-            return await notice(interaction, "Not Allowed", f"> Only <@&{TRYOUT_HOST_ROLE_ID}> can host tryouts.")
-        raw = self.duration.value.strip()
-        if not raw.isdecimal() or not 1 <= int(raw) <= 1440:
-            return await notice(interaction, "Invalid Duration", "> Enter 1 to 1440 minutes.")
-        server = parse_server_link(self.server.value)
-        if not server:
-            return await notice(interaction, "Invalid Server Link", SERVER_HELP)
-        rb = await bot.roblox.user_by_name(self.username.value.strip())
-        if not rb:
-            return await notice(interaction, "Not Found", "> That Roblox username was not found.")
-        squad_save_profile(interaction.user.id, rb)
-        try:
-            host = await tryout_player(interaction.user.id, roblox_of(interaction.user.id))
-            channel, t = await create_tryout(interaction.guild, host, server, int(raw))
-        except Exception as exc:
-            print(f"Tryout creation failed: {exc!r}")
-            return await notice(interaction, "Ticket Failed", "> Check my Manage Channels and Manage Roles permissions.")
-        lines = [f"> Your ticket is ready: {channel.mention}"]
-        if not t["announce_msg"]:
-            lines.append("> I could not post the announcement. Check the announcement channel.")
-        await interaction.followup.send(view=build_card("Tryout Opened", [lines], accent=GREEN), ephemeral=True)
-        try:
-            await ensure_rank_roles(interaction.guild)
-        except discord.HTTPException as exc:
-            print(f"Could not create the rank roles: {exc!r}")
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception):
-        await safe_reply(interaction, "Something went wrong. Please try again.")
-        print(f"TryoutSetupModal error: {error!r}")
-
-
-async def open_tryout_setup(interaction):
-    if not is_tryout_host(interaction.user):
-        return await notice(interaction, "Not Allowed", f"> Only <@&{TRYOUT_HOST_ROLE_ID}> can host tryouts.")
-    await interaction.response.send_modal(TryoutSetupModal(store.d["profiles"].get(str(interaction.user.id), {})))
-
-
-async def add_tryout_player(interaction, cid: int):
-    """interaction must already be deferred (ephemeral)."""
-    async with _TRYOUT_LOCK:
-        t = tryout_tickets().get(str(cid))
-        if not t or t["status"] != "open":
-            return await notice(interaction, "Tryout Closed", "> This tryout is no longer open.", accent=GREY)
-        user = interaction.user
-        if user.id == t["host"]["discord_id"]:
-            return await notice(interaction, "Host", "> You are hosting this tryout.", accent=GREY)
-        joined = any(p["discord_id"] == user.id for p in t["players"])
-        if not joined and len(t["players"]) >= TRYOUT_MAX:
-            return await notice(interaction, "Tryout Full", "> There are no slots left.", accent=GREY)
-        channel = interaction.guild.get_channel(cid)
-        vc = interaction.guild.get_channel(t["vc_id"]) if t.get("vc_id") else None
-        if not channel:
-            return await notice(interaction, "Tryout Closed", "> The ticket no longer exists.", accent=GREY)
-        try:
-            await channel.set_permissions(user, view_channel=True, send_messages=True,
-                                          read_message_history=True, attach_files=True)
-            if vc:
-                await vc.set_permissions(user, view_channel=True, connect=True, speak=True)
-        except discord.HTTPException as exc:
-            print(f"Could not give tryout access: {exc!r}")
-            return await notice(interaction, "Could Not Join", "> Ask staff to check my channel permissions.")
-        if not joined:
-            t["players"].append(await tryout_player(user.id, roblox_of(user.id)))
-            store.save()
-    await refresh_tryout(t)
-    await interaction.followup.send(view=build_card(
-        "Tryout Joined", [f"> The ticket is open to you: {channel.mention}"], accent=GREEN), ephemeral=True)
-
-
-class TryoutNameModal(discord.ui.Modal):
-    def __init__(self, cid: int):
-        super().__init__(title="Roblox Username", timeout=600)
-        self.cid = cid
-        self.username = discord.ui.TextInput(min_length=3, max_length=20)
-        self.add_item(discord.ui.Label(text="Roblox Username", component=self.username))
-
-    async def on_submit(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-        rb = await bot.roblox.user_by_name(self.username.value.strip())
-        if not rb:
-            return await notice(interaction, "Not Found", "> That Roblox username was not found.")
-        squad_save_profile(interaction.user.id, rb)
-        await add_tryout_player(interaction, self.cid)
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception):
-        await safe_reply(interaction, "Something went wrong. Please try again.")
-        print(f"TryoutNameModal error: {error!r}")
-
-
-class TryoutResultModal(discord.ui.Modal):
-    def __init__(self, t, names: dict):
-        super().__init__(title="Tryout Result", timeout=600)
-        self.cid = t["channel_id"]
-        self.player = discord.ui.Select(placeholder="Choose a participant", options=[
-            discord.SelectOption(label=names[p["discord_id"]][:100], value=str(p["discord_id"]),
-                                 description=t["results"].get(str(p["discord_id"]), "No result yet"))
-            for p in t["players"]])
-        self.rank = discord.ui.Select(placeholder="Choose their rank",
-                                      options=[discord.SelectOption(label=r, value=r) for r in TRYOUT_RANKS])
-        self.add_item(discord.ui.Label(text="Participant", component=self.player))
-        self.add_item(discord.ui.Label(text="Result", component=self.rank))
-
-    async def on_submit(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-        t = tryout_tickets().get(str(self.cid))
-        if not t or not can_run_tryout(t, interaction.user):
-            return await notice(interaction, "Not Allowed", "> You cannot add results here.")
-        uid, rank = int(self.player.values[0]), self.rank.values[0]
-        try:
-            roles = await ensure_rank_roles(interaction.guild)
-            member = await interaction.guild.fetch_member(uid)
-            old = [r for r in member.roles if r in roles.values() and r != roles[rank]]
-            if old:
-                await member.remove_roles(*old, reason="Rivalz tryout result")
-            await member.add_roles(roles[rank], reason="Rivalz tryout result")
-        except discord.HTTPException as exc:
-            print(f"Could not give the rank role: {exc!r}")
-            return await notice(interaction, "Role Failed",
-                                "> Is the player still here? My role must be above the rank roles.")
-        t["results"][str(uid)] = rank
-        store.save()
-        await refresh_tryout(t)
-        left = sum(1 for p in t["players"] if str(p["discord_id"]) not in t["results"])
-        await interaction.followup.send(f"Saved: <@{uid}> is **{rank}**. {left} participant(s) left.",
-                                        ephemeral=True, allowed_mentions=NO_PING)
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception):
-        await safe_reply(interaction, "Something went wrong. Please try again.")
-        print(f"TryoutResultModal error: {error!r}")
+async def tryout_offer_delete(t, channel):
+    row = discord.ui.Button(label="Open Announcement",
+                            url=f"https://discord.com/channels/{t['guild_id']}/{t['announce_channel']}/{t['announce_msg']}")
+    view = build_card("Tryout Complete", [["> Every participant has a role. You can delete this ticket now."]],
+                      accent=GREEN, buttons=[row, TryoutButton("delete", t["guild_id"], t["number"],
+                                                               label="Delete Ticket", style=discord.ButtonStyle.danger)])
+    await channel.send(view=view)
 
 
 class TryoutButton(discord.ui.DynamicItem[discord.ui.Button],
-                   template=r"rv:try:(?P<act>join|server|prof|end|result|delete):(?P<cid>\d+)"):
-    LOOK = {"join": ("Join Tryout", discord.ButtonStyle.success),
-            "server": ("Join", discord.ButtonStyle.success),
-            "prof": ("Open Profile", discord.ButtonStyle.secondary),
-            "end": ("End", discord.ButtonStyle.danger),
-            "result": ("Add Result", discord.ButtonStyle.primary),
-            "delete": ("Delete Ticket", discord.ButtonStyle.danger)}
-
-    def __init__(self, act: str, cid: int):
-        label, style = self.LOOK[act]
-        super().__init__(discord.ui.Button(label=label, style=style, custom_id=f"rv:try:{act}:{cid}"))
-        self.act, self.cid = act, int(cid)
+                   template=r"rv:try:(?P<act>join|assign|close|delete|pa|pt):(?P<gid>\d+):(?P<num>\d+):(?P<page>-?\d+)"):
+    def __init__(self, act, gid, num, page=0, **kw):
+        super().__init__(discord.ui.Button(custom_id=f"rv:try:{act}:{gid}:{num}:{page}", **kw))
+        self.act, self.gid, self.num, self.page = act, gid, num, page
 
     @classmethod
-    async def from_custom_id(cls, interaction, item, match, /):
-        return cls(match["act"], int(match["cid"]))
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception):
-        await safe_reply(interaction, "Something went wrong. Please try again.")
-        print(f"TryoutButton({self.act}) error: {error!r}")
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["act"], int(match["gid"]), int(match["num"]), int(match["page"]), label=item.label)
 
     async def callback(self, interaction: discord.Interaction):
-        t = tryout_tickets().get(str(self.cid))
-        if not t:
-            return await notice(interaction, "Tryout Closed", "> This tryout no longer exists.", accent=GREY)
-        if not await guard(interaction, t["guild_id"]):
+        if not await guard(interaction):
             return
-        act, user = self.act, interaction.user
-        if act == "join":
-            if t["status"] != "open":
-                return await notice(interaction, "Tryout Closed", "> This tryout has ended.", accent=GREY)
-            if not roblox_of(user.id):
-                return await interaction.response.send_modal(TryoutNameModal(self.cid))
-            await interaction.response.defer(ephemeral=True)
-            return await add_tryout_player(interaction, self.cid)
-        if act == "server":
-            return await interaction.response.send_message(view=build_card(
-                "Join Tryout Server", ["> Tap **Open Roblox** to join."], accent=GREEN, timeout=600,
-                buttons=[discord.ui.Button(label="Open Roblox", url=server_url(t["server"]))]), ephemeral=True)
-        if act == "prof":
-            people = [t["host"]] + t["players"]
-            return await interaction.response.send_message(view=build_card(
-                "Open Profile", ["> Choose whose Roblox profile you want to open."],
-                buttons=profile_buttons(people), timeout=600), ephemeral=True)
-        if not can_run_tryout(t, user):
-            return await notice(interaction, "Not Allowed", "> Only the tryout host or staff can do that.")
-        if act == "end":
-            if t["status"] != "open":
-                return await notice(interaction, "Already Ended", "> This tryout has already ended.")
-            t["status"], t["ended_at"] = "ended", int(time.time())
+        t = tryout_get(self.gid, self.num)
+        if not t:
+            return await safe_reply(interaction, "This tryout is no longer tracked.")
+        if self.act in ("pa", "pt"):
+            kind = "announce" if self.act == "pa" else "ticket"
+            return await interaction.response.edit_message(view=tryout_view(t, kind, self.page), allowed_mentions=NO_PING)
+        if self.act == "join":
+            error = tryout_join_error(t, interaction.user)
+            if error:
+                return await safe_reply(interaction, error)
+            prof = store.d["profiles"].get(str(interaction.user.id), {})
+            return await interaction.response.send_modal(TryoutJoinModal(self.gid, self.num, prof))
+        if not tryout_can_manage(t, interaction.user):
+            return await safe_reply(interaction, "Only the tryout host or staff can use this.")
+        if self.act == "assign":
+            if not t["participants"]:
+                return await safe_reply(interaction, "Nobody has joined yet.")
+            return await interaction.response.send_modal(TryoutAssignModal(t))
+        if self.act == "close":
+            t["status"] = "closed"
             store.save()
             await interaction.response.defer()
-            await refresh_tryout(t)
-            if t.get("announce_msg"):
-                chan = await get_channel_safe(t["announce_channel"])
-                if chan:
-                    try:
-                        await chan.get_partial_message(t["announce_msg"]).edit(view=tryout_announce_view(t))
-                    except discord.HTTPException:
-                        pass
-            text = ("> Press **Add Result** for each participant." if t["players"]
-                    else "> Nobody joined, so there are no results to add.")
-            return await interaction.followup.send(view=build_card(
-                "Tryout Ended", [f"> <@{t['host']['discord_id']}>", text], accent=GREY,
-                buttons=[TryoutButton("result", self.cid)] if t["players"] else None))
-        if t["status"] == "open":
-            return await notice(interaction, "Not Ready", "> End the tryout first.")
-        if act == "result":
-            if not t["players"]:
-                return await notice(interaction, "No Participants", "> Nobody joined this tryout.", accent=GREY)
-            names = {}
-            for p in t["players"]:
-                m = interaction.guild.get_member(p["discord_id"])
-                names[p["discord_id"]] = f"{m.display_name if m else 'Player'} (@{p['roblox_name']})"
-            return await interaction.response.send_modal(TryoutResultModal(t, names))
-        missing = [p for p in t["players"] if str(p["discord_id"]) not in t["results"]]
-        if missing and not is_staff(user):
-            return await notice(interaction, "Results Missing", f"> {len(missing)} participant(s) still need a result.")
-        await interaction.response.send_message("Deleting this tryout in 5 seconds.")
-        archive = store.d.setdefault("tryout_archive", [])
-        archive.append(dict(t))
-        del archive[:-300]
-        tryout_tickets().pop(str(self.cid), None)
+            await tryout_refresh(t)
+            if tryout_all_assigned(t):
+                await tryout_offer_delete(t, interaction.channel)
+            return
+        # delete
+        if not tryout_all_assigned(t):
+            return await safe_reply(interaction, "Assign a role to every participant first.")
+        await interaction.response.send_message("This ticket will be deleted in 5 seconds.")
+        t["status"] = "finished"
         store.save()
+        await tryout_refresh(t)
         await asyncio.sleep(5)
-        for chan_id in (t.get("vc_id"), self.cid):
-            chan = interaction.guild.get_channel(chan_id) if chan_id else None
-            if chan:
+        try:
+            await interaction.channel.delete(reason=f"Tryout ticket deleted by {interaction.user}")
+        except discord.HTTPException as exc:
+            print(f"Could not delete the tryout ticket: {exc!r}")
+
+
+def tryout_join_error(t, user):
+    if user.id == t["host_id"]:
+        return "You are hosting this tryout."
+    if any(p["discord_id"] == user.id for p in t["participants"]):
+        return "You already joined this tryout."
+    if not tryout_is_open(t):
+        return "Joining is closed for this tryout."
+    return None
+
+
+class TryoutJoinModal(discord.ui.Modal):
+    def __init__(self, gid, num, profile=None):
+        super().__init__(title="Join Tryout", timeout=600)
+        self.gid, self.num = gid, num
+        self.username = discord.ui.TextInput(label="Roblox username",
+            default=(profile or {}).get("roblox_name") or None, min_length=3, max_length=20)
+        self.add_item(self.username)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        rb = await bot.roblox.user_by_name(self.username.value.strip())
+        if not rb:
+            return await notice(interaction, "Username Not Found", "> Check your Roblox username.")
+        avatar = (await bot.roblox.avatars([rb["id"]])).get(rb["id"])
+        t = tryout_get(self.gid, self.num)
+        if not t:
+            return await safe_reply(interaction, "This tryout is no longer tracked.")
+        error = tryout_join_error(t, interaction.user)   # checked again: the lookups above took time
+        if not error and any(p["roblox_id"] == rb["id"] for p in t["participants"]):
+            error = "That Roblox account already joined."
+        if error:
+            return await safe_reply(interaction, error)
+        prof = {"roblox_id": rb["id"], "roblox_name": rb["name"], "roblox_display": rb["display"]}
+        t["participants"].append({**prof, "discord_id": interaction.user.id, "avatar": avatar})
+        store.d["profiles"].setdefault(str(interaction.user.id), {}).update(prof)
+        store.save()
+        channel = await get_channel_safe(t["channel_id"])
+        access = ""
+        if channel:
+            try:
+                await channel.set_permissions(interaction.user, view_channel=True, send_messages=True,
+                                              read_message_history=True, reason="Joined tryout")
+                access = f" Ticket: {channel.mention}"
+            except discord.HTTPException as exc:
+                print(f"Could not give tryout ticket access: {exc!r}")
+        await tryout_refresh(t)
+        url = server_url(t["server"])
+        await safe_reply(interaction, f"You joined the tryout.{access}" + (f"\n[Join the server]({url})" if url else ""))
+
+
+class TryoutAssignModal(discord.ui.Modal):
+    def __init__(self, t):
+        super().__init__(title="Assign Role", timeout=600)
+        self.gid, self.num = t["guild_id"], t["number"]
+        waiting = sorted(t["participants"], key=lambda p: str(p["discord_id"]) in t["results"])  # unassigned first
+        self.participant = discord.ui.Select(placeholder="Choose a participant", options=[
+            discord.SelectOption(label=p["roblox_display"][:100], value=str(p["discord_id"]),
+                                 description=(f"@{p['roblox_name']}" + (f" - {t['results'][str(p['discord_id'])]}"
+                                              if str(p["discord_id"]) in t["results"] else ""))[:100])
+            for p in waiting[:25]])
+        self.rank = discord.ui.Select(placeholder="Choose a role",
+                                      options=[discord.SelectOption(label=r, value=r) for r in TRYOUT_RANK_LABELS])
+        self.add_item(discord.ui.Label(text="Participant", component=self.participant))
+        self.add_item(discord.ui.Label(text="Role", component=self.rank))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        t = tryout_get(self.gid, self.num)
+        if not t or not tryout_can_manage(t, interaction.user):
+            return await safe_reply(interaction, "You cannot assign roles for this tryout.")
+        uid, rank = int(self.participant.values[0]), self.rank.values[0]
+        guild = interaction.guild
+        member = await member_of(guild, uid)
+        if not member:   # left the server: drop them so the tryout can still be completed
+            t["participants"] = [p for p in t["participants"] if p["discord_id"] != uid]
+            t["results"].pop(str(uid), None)
+            await safe_reply(interaction, "That player left the server and was removed from the tryout.")
+        else:
+            try:
+                role = discord.utils.get(guild.roles, name=rank) or await guild.create_role(name=rank, reason="Tryout role")
+                old = [r for r in member.roles if r.name in TRYOUT_RANK_LABELS and r.id != role.id]
+                if old:
+                    await member.remove_roles(*old, reason="New tryout result")
+                await member.add_roles(role, reason=f"Tryout result by {interaction.user}")
+            except discord.HTTPException as exc:
+                print(f"Could not assign the tryout role: {exc!r}")
+                return await safe_reply(interaction, "Could not assign the role. Give the bot **Manage Roles** and move "
+                                                     "its role above the tryout roles.")
+            t["results"][str(uid)] = rank
+            await safe_reply(interaction, f"Gave <@{uid}> the **{rank}** role.")
+        first_time = t["status"] == "open"
+        t["status"] = "closed"            # no new players once results start
+        complete = tryout_all_assigned(t)
+        offer = complete and not t.get("delete_offered")
+        t["delete_offered"] = t.get("delete_offered") or complete
+        store.save()
+        await tryout_refresh(t)
+        if offer:
+            await tryout_offer_delete(t, interaction.channel)
+
+
+class TryoutHostModal(discord.ui.Modal):
+    def __init__(self, profile=None):
+        super().__init__(title="Tryout Setup", timeout=600)
+        self.username = discord.ui.TextInput(label="Roblox username",
+            default=(profile or {}).get("roblox_name") or None, min_length=3, max_length=20)
+        self.server = discord.ui.TextInput(label="Roblox server link", min_length=10, max_length=400)
+        self.duration = discord.ui.TextInput(label="Duration in minutes", default="30", min_length=1, max_length=4)
+        self.region = discord.ui.Select(placeholder="Choose a region", options=[
+            discord.SelectOption(label=role_name, value=key) for key, role_name in TRYOUT_REGIONS.items()])
+        self.add_item(self.username)
+        self.add_item(self.server)
+        self.add_item(self.duration)
+        self.add_item(discord.ui.Label(text="Region ping", component=self.region))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        raw = self.duration.value.strip()
+        server = parse_server_link(self.server.value)
+        if not raw.isascii() or not raw.isdigit() or not 1 <= int(raw) <= 1440:
+            return await notice(interaction, "Invalid Duration", "> Enter 1 to 1440 minutes.")
+        if not server:
+            return await notice(interaction, "Invalid Server Link", SERVER_HELP)
+        region = self.region.values[0]
+        wanted = TRYOUT_REGIONS[region]
+        role = discord.utils.find(lambda r: r.name.casefold() == wanted.casefold(), guild.roles)
+        if not role:
+            return await notice(interaction, "Role Missing", f"> Create a role named **{wanted}** first.")
+        announce = guild.get_channel(TRYOUT_ANNOUNCE_CHANNEL)
+        if not announce:
+            return await notice(interaction, "Channel Missing",
+                                f"> I cannot see the tryout channel (`{TRYOUT_ANNOUNCE_CHANNEL}`).")
+        rb = await bot.roblox.user_by_name(self.username.value.strip())
+        if not rb:
+            return await notice(interaction, "Username Not Found", "> Check your Roblox username.")
+        prof = {"roblox_id": rb["id"], "roblox_name": rb["name"], "roblox_display": rb["display"]}
+        store.d["profiles"].setdefault(str(interaction.user.id), {}).update(prof)
+        avatar = (await bot.roblox.avatars([rb["id"]])).get(rb["id"])
+
+        data = tryout_server_data(guild.id)
+        data["counter"] += 1
+        number = data["counter"]
+        t = {"number": number, "guild_id": guild.id, "host_id": interaction.user.id,
+             "profile": {**prof, "avatar": avatar}, "server": server, "region": region, "region_role": role.id,
+             "created": int(time.time()), "closes": int(time.time()) + int(raw) * 60,
+             "status": "open", "participants": [], "results": {}, "announce_channel": announce.id}
+
+        see = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+        overwrites = {guild.default_role: discord.PermissionOverwrite(view_channel=False), interaction.user: see,
+                      guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True,
+                                                            read_message_history=True, embed_links=True)}
+        staff = guild.get_role(STAFF_ROLE_ID) if STAFF_ROLE_ID else None
+        if staff:
+            overwrites[staff] = see
+        category = guild.get_channel(gcfg(guild.id)["cat"].get("tickets") or 0)
+        channel = None
+        try:
+            channel = await guild.create_text_channel(
+                f"tryout-{number:03d}", overwrites=overwrites, reason="Rivalz tryout ticket",
+                category=category if isinstance(category, discord.CategoryChannel) else None)
+            t["channel_id"] = channel.id
+            t["message_id"] = 0
+            data["tickets"][str(number)] = t
+            msg = await announce.send(view=tryout_view(t, "announce"), allowed_mentions=discord.AllowedMentions(
+                everyone=False, users=False, roles=[role]))
+            t["announce_msg"] = msg.id
+            msg = await channel.send(view=tryout_view(t, "ticket"), allowed_mentions=NO_PING)
+            t["message_id"] = msg.id
+        except discord.HTTPException as exc:
+            print(f"Could not open the tryout: {exc!r}")
+            data["tickets"].pop(str(number), None)
+            if channel:
                 try:
-                    await chan.delete(reason="Rivalz tryout deleted")
+                    await channel.delete(reason="Tryout setup failed")
                 except discord.HTTPException:
                     pass
+            store.save()
+            return await notice(interaction, "Tryout Failed",
+                                "> Check the bot's **Manage Channels** permission and that it can send in the tryout channel.")
+        store.save()
+        await safe_reply(interaction, f"Tryout posted in {announce.mention}. Your ticket: {channel.mention}")
 
 
 class ModeSelect(discord.ui.Select):
@@ -3757,7 +3585,6 @@ class ModeSelect(discord.ui.Select):
             options=[
                 discord.SelectOption(label="Duel", value="duel", description="Competitive match against a rival you pick."),
                 discord.SelectOption(label="Squad Up", value="squad", description="Team match: 2v2, 3v3, 5v5 or custom."),
-                discord.SelectOption(label="Tryouts", value="tryout", description="Tryout hosts only."),
             ],
         )
 
@@ -3765,9 +3592,7 @@ class ModeSelect(discord.ui.Select):
         if not await guard(interaction):
             return
         mode = self.values[0]
-        if mode == "tryout":
-            await open_tryout_setup(interaction)
-        elif mode == "squad":
+        if mode == "squad":
             await interaction.response.defer(ephemeral=True)      # the card image takes a moment to draw
             state = await squad_new_state(interaction.user)
             view, file = await squad_setup_payload(state)
@@ -5376,7 +5201,7 @@ class GuardedTree(app_commands.CommandTree):
         if is_owner(interaction.user):
             return True
         cmd = interaction.command
-        if cmd is not None and cmd.qualified_name in ("ping", "member stats", "streak"):     # /ping, /member stats and /streak work for everyone
+        if cmd is not None and cmd.qualified_name in ("ping", "member stats", "streak", "tryout"):     # /ping, /member stats and /streak work for everyone
             return True
         await safe_reply(interaction, "Owner only.")
         return False
@@ -5414,7 +5239,8 @@ class Rivalz(commands.Bot):
         self.roblox = RobloxClient(self.session)
         self.add_dynamic_items(ChallengeButton, TicketButton, ReopenButton, OpenGankButton, LbButton, LbPage, LbSelect, LbJump,
                                SpectateButton, LogSpectatorsButton, RemoveSpectatorButton,
-                               SquadLobbyButton, SquadTicketButton, SquadInviteButton, TryoutButton)
+                               SquadLobbyButton, SquadTicketButton, SquadInviteButton,
+                               TryoutButton)
         self.add_view(PanelView())   # keeps the panel working after a restart
         await self.tree.sync()
         expiry_loop.start()
@@ -5499,8 +5325,6 @@ class Rivalz(commands.Bot):
 
     async def on_guild_channel_delete(self, channel):
         if squad_tickets().pop(str(getattr(channel, "id", 0)), None) is not None:   # a squad ticket removed by hand
-            store.save()
-        if tryout_tickets().pop(str(getattr(channel, "id", 0)), None) is not None:
             store.save()
         t = store.d["tickets"].get(str(getattr(channel, "id", 0)))
         if t and t.get("ongoing_msg"):  # a ticket removed by hand: take its live card down too
@@ -7175,6 +6999,16 @@ async def update_cmd(interaction: discord.Interaction):
     if created:
         sections.append(["**Created**"] + [f"> {x}" for x in created])
     await interaction.followup.send(view=build_card("Update Complete", sections, accent=GREEN), ephemeral=True)
+
+
+@bot.tree.command(name="tryout", description="Staff: host a tryout.")
+@app_commands.guild_only()
+async def tryout_cmd(interaction: discord.Interaction):
+    if not await guard(interaction):
+        return
+    if not is_staff(interaction.user):
+        return await safe_reply(interaction, "Staff only.")
+    await interaction.response.send_modal(TryoutHostModal(store.d["profiles"].get(str(interaction.user.id), {})))
 
 
 @bot.tree.command(name="help", description="See what Rivalz can do.")
