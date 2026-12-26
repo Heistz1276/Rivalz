@@ -712,14 +712,11 @@ async def duel_banner_file():
     if not DUEL_GIF:
         return None
     try:
-        data = await asyncio.to_thread(wide_duel_gif, DUEL_GIF)
+        data = await asyncio.to_thread(Path(DUEL_GIF).read_bytes)
         return discord.File(io.BytesIO(data), filename="duel.gif")
-    except Exception as exc:
-        print(f"Could not resize duel.gif: {exc!r}")
-        try:
-            return discord.File(DUEL_GIF, filename="duel.gif")
-        except OSError:
-            return None
+    except OSError as exc:
+        print(f"Could not load duel.gif: {exc!r}")
+        return None
 
 
 # The opened Duel card uses a rendered information panel for the two-column layout.
@@ -807,7 +804,11 @@ def ticket_view(t, ping=False):
         view.add_item(discord.ui.TextDisplay(f"<@{p0['discord_id']}> <@{p1['discord_id']}>"))
 
     c = discord.ui.Container(accent_colour=m["colour"] if status == "open" else GREY)
-    c.add_item(discord.ui.TextDisplay(f"## {m['name']} Ticket #{t['number']:03d}"))
+    title = discord.ui.TextDisplay(f"## {m['name']} Ticket #{t['number']:03d}")
+    if status == "open":
+        c.add_item(discord.ui.Section(title, accessory=TicketEditButton("duel", t["channel_id"])))
+    else:
+        c.add_item(title)
     if t.get("banner"):   # the duel.gif that was attached when the ticket was opened
         gallery = discord.ui.MediaGallery()
         gallery.add_item(media="attachment://duel.gif")
@@ -891,7 +892,7 @@ async def refresh_ticket(t):
         channel = bot.get_channel(t["channel_id"]) or await bot.fetch_channel(t["channel_id"])
         if t["status"] == "open":
             panel = await duel_info_file(t)
-            banner = await duel_banner_file() if t.get("banner") and not t.get("wide_gif") else None
+            banner = await duel_banner_file() if t.get("banner") and t.get("duel_banner_version") != 2 else None
             if panel or banner:
                 message = await channel.fetch_message(t["message_id"])
                 replaced = {"duel_info.png"} if panel else set()
@@ -902,6 +903,7 @@ async def refresh_ticket(t):
                 await message.edit(view=ticket_view(t), attachments=kept + ([banner] if banner else []) + ([panel] if panel else []))
                 if banner:
                     t["wide_gif"] = True
+                    t["duel_banner_version"] = 2
                 store.save()
                 return
             t["duel_panel"] = False
@@ -913,7 +915,7 @@ async def refresh_ticket(t):
 async def refresh_wide_duel_banners():
     """Update older open Duel cards one at a time after startup."""
     for t in list(store.d["tickets"].values()):
-        if t.get("status") == "open" and t.get("banner") and not t.get("wide_gif"):
+        if t.get("status") == "open" and t.get("banner") and t.get("duel_banner_version") != 2:
             try:
                 await refresh_ticket(t)
             except Exception as exc:
@@ -1232,9 +1234,7 @@ async def update_result(t, by_id=None, force=False, files=None) -> bool:
 async def create_ticket(guild: discord.Guild, ch, number=None):
     m = MODES[ch["mode"]]
     if number is None:
-        store.d["counters"][ch["mode"]] += 1
-        n = store.d["counters"][ch["mode"]]
-        store.save()
+        n = next_guild_ticket_number(guild.id, ch["mode"])
     else:
         n = number
     name = f"{m['prefix']}-{n:03d}"
@@ -1313,6 +1313,7 @@ async def create_ticket(guild: discord.Guild, ch, number=None):
     banner = await duel_banner_file()
     t["banner"] = banner is not None
     t["wide_gif"] = banner is not None
+    t["duel_banner_version"] = 2 if banner else 0
     panel = await duel_info_file(t)
     t["duel_panel"] = panel is not None
     files = ([banner] if banner else []) + ([panel] if panel else [])
@@ -1331,21 +1332,73 @@ async def create_ticket(guild: discord.Guild, ch, number=None):
     return channel, t
 
 
+_ACCEPTING_CHALLENGES = set()
+
+
+def challenge_ticket_id(ch):
+    if not ch:
+        return None
+    if ch.get("ticket_channel_id"):
+        return ch["ticket_channel_id"]
+    return next((t["channel_id"] for t in store.d["tickets"].values()
+                 if t.get("challenge") == ch.get("id") and t.get("guild_id") == ch.get("guild_id")), None)
+
+
+def recover_challenge_state(ch):
+    # A restarted process may have saved "accepting" before ticket creation finished.
+    if ch and ch.get("status") == "accepting" and ch["id"] not in _ACCEPTING_CHALLENGES:
+        cid = challenge_ticket_id(ch)
+        if cid:
+            ch["status"], ch["ticket_channel_id"] = "accepted", cid
+        else:
+            ch["status"] = "pending"
+        store.save()
+
+
+async def challenge_progress_reply(interaction, ch):
+    status = ch.get("status") if ch else None
+    if status == "accepting":
+        text = "Your ticket is being created. Please wait a moment."
+    elif status == "accepted":
+        cid = challenge_ticket_id(ch)
+        text = f"Your ticket is ready: <#{cid}>." if cid else "This challenge was already accepted."
+    else:
+        text = "This challenge is no longer active."
+    if interaction.response.is_done():
+        await interaction.followup.send(text, ephemeral=True)
+    else:
+        await interaction.response.send_message(text, ephemeral=True)
+
+
 async def process_accept(ch, rival, prof):
     """Create the ticket for an accepted challenge. Returns (channel, error)."""
+    recover_challenge_state(ch)
     if ch.get("status") != "pending":
-        return None, "already accepted"
-    ch["status"] = "accepted"
+        return None, "challenge busy or closed"
+    _ACCEPTING_CHALLENGES.add(ch["id"])
+    ch["status"] = "accepting"
     ch["opp"] = {k: prof.get(k) for k in ("roblox_id", "roblox_name", "roblox_display")}
-    store.save()
     guild = bot.get_guild(ch["guild_id"])
     try:
+        store.save()
         channel, t = await create_ticket(guild, ch)
+        ch["status"], ch["ticket_channel_id"] = "accepted", channel.id
+        store.save()
     except Exception as exc:
+        # create_ticket can save the ticket before a later announcement fails.
+        cid = challenge_ticket_id(ch)
+        if cid:
+            channel = bot.get_channel(cid)
+            if channel:
+                ch["status"], ch["ticket_channel_id"] = "accepted", cid
+                store.save()
+                return channel, None
         ch["status"] = "pending"
         store.save()
         print(f"Ticket creation failed: {exc!r}")
         return None, exc
+    finally:
+        _ACCEPTING_CHALLENGES.discard(ch["id"])
 
     try:   # a fighter on a streak: tell the streaks channel it is on the line
         asyncio.create_task(announce_on_the_line(t))
@@ -1389,13 +1442,15 @@ class ChallengeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"rv:(
 
     async def callback(self, interaction: discord.Interaction):
         ch = store.d["challenges"].get(self.cid)
-        if not ch or ch["status"] != "pending":
-            return await interaction.response.edit_message(
-                view=build_card("Challenge Closed", ["> This challenge is no longer active."], accent=GREY))
-        if interaction.user.id != ch["opponent"]:
+        if ch and interaction.user.id != ch["opponent"]:
             return await interaction.response.send_message("This challenge is not for you.", ephemeral=True)
+        recover_challenge_state(ch)
+        if not ch or ch["status"] != "pending":
+            return await challenge_progress_reply(interaction, ch)
         if not await guard(interaction, ch["guild_id"]):
             return
+        if ch["status"] != "pending":
+            return await challenge_progress_reply(interaction, ch)
 
         m = MODES[ch["mode"]]
         if self.act == "dec":
@@ -1422,6 +1477,8 @@ class ChallengeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"rv:(
         await interaction.response.defer()
         channel, err = await process_accept(ch, interaction.user, prof)
         if err:
+            if ch.get("status") in ("accepting", "accepted"):
+                return await challenge_progress_reply(interaction, ch)
             await notice(interaction, "Ticket Failed", "The ticket could not be opened right now. Press Accept again in a moment.")
 
 
@@ -1437,8 +1494,11 @@ class RivalNameModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
         ch = store.d["challenges"].get(self.cid)
-        if not ch or ch["status"] != "pending" or interaction.user.id != ch["opponent"]:
-            return await notice(interaction, "Challenge Closed", "> This challenge is no longer active.")
+        if ch and interaction.user.id != ch["opponent"]:
+            return await safe_reply(interaction, "This challenge is not for you.")
+        recover_challenge_state(ch)
+        if not ch or ch["status"] != "pending":
+            return await challenge_progress_reply(interaction, ch)
         rb = await bot.roblox.user_by_name(self.name.value.strip())
         if not rb:
             return await notice(interaction, "Not Found", "> That Roblox username was not found. Press Accept and try again.")
@@ -1447,6 +1507,8 @@ class RivalNameModal(discord.ui.Modal):
         store.save()
         channel, err = await process_accept(ch, interaction.user, prof)
         if err:
+            if ch.get("status") in ("accepting", "accepted"):
+                return await challenge_progress_reply(interaction, ch)
             return await notice(interaction, "Ticket Failed", "The ticket could not be opened right now. Press Accept again in a moment.")
         await interaction.followup.send(view=build_card(
             "Challenge Accepted", [f"> Username saved and your ticket is ready: {channel.mention}"], accent=GREEN,
@@ -1821,6 +1883,12 @@ async def refresh_guild_cards(guild):
                 await post_ongoing(t)
                 cards += 1
         await asyncio.sleep(0.3)
+    for st in list(squad_tickets().values()):
+        if st.get("guild_id") == guild.id and st.get("status") == "open":
+            await refresh_squad_ticket(st)
+    for t in list(tryout_tickets().values()):
+        if t.get("guild_id") == guild.id and t.get("status") == "open":
+            await refresh_tryout(t)
     await refresh_leaderboards(guild, repost=True)
     return tickets, cards
 
@@ -3291,7 +3359,8 @@ async def tryout_log(t, event, by_id=None):
 async def publish_tryout_result(t, player, rank, role_id):
     try:
         guild = bot.get_guild(t["guild_id"])
-        chan = guild.get_channel(TRYOUT_RESULT_CHANNEL_ID) if guild else None
+        cid = cfg_channel_id(t["guild_id"], "tryout_results") or TRYOUT_RESULT_CHANNEL_ID
+        chan = guild.get_channel(cid) if guild else None
         if not isinstance(chan, discord.TextChannel):
             chan = await tryout_named_channel(t["guild_id"], "tryouts-result")
         if not chan:
@@ -3512,7 +3581,11 @@ def tryout_view(t):
     host, is_open = t["host"], t["status"] == "open"
     view = discord.ui.LayoutView(timeout=None)
     c = discord.ui.Container(accent_colour=TRYOUT_COLOUR if is_open else GREY)
-    c.add_item(discord.ui.TextDisplay(f"## Tryout Ticket #{t['number']:03d}"))
+    title = discord.ui.TextDisplay(f"## Tryout Ticket #{t['number']:03d}")
+    if is_open:
+        c.add_item(discord.ui.Section(title, accessory=TicketEditButton("tryout", t["channel_id"])))
+    else:
+        c.add_item(title)
     if t.get("banner"):
         gallery = discord.ui.MediaGallery()
         gallery.add_item(media="attachment://tryout-ticket.gif")
@@ -3653,9 +3726,7 @@ async def refresh_tryout(t):
 
 
 async def create_tryout(guild, host, server, minutes, region):
-    store.d["counters"]["tryout"] = store.d["counters"].get("tryout", 0) + 1
-    n = store.d["counters"]["tryout"]
-    store.save()
+    n = next_guild_ticket_number(guild.id, "tryout")
     cat_id = gcfg(guild.id)["cat"].get("tickets")
     category = guild.get_channel(cat_id) if cat_id else None
     member = guild.get_member(host["discord_id"]) or await guild.fetch_member(host["discord_id"])
@@ -3704,8 +3775,8 @@ async def create_tryout(guild, host, server, minutes, region):
     tryout_tickets()[str(channel.id)] = t
     store.save()
 
-    chan = guild.get_channel(TRYOUT_CHANNEL_ID)
-    if chan:
+    chan = guild.get_channel(cfg_channel_id(guild.id, "tryout_anncs") or TRYOUT_CHANNEL_ID)
+    if isinstance(chan, discord.TextChannel):
         try:
             t["announce_banner"] = bool(TRYOUT_ANNOUNCE_GIF)
             media = {"file": discord.File(TRYOUT_ANNOUNCE_GIF, filename="tryout-anncs.gif")} if TRYOUT_ANNOUNCE_GIF else {}
@@ -4500,9 +4571,7 @@ async def sq_say(L, title, text, accent, top_text=None, buttons=None):
 
 async def create_squad_ticket(guild: discord.Guild, L, teams, captains=None, number=None):
     if number is None:
-        store.d["counters"]["squad"] = store.d["counters"].get("squad", 0) + 1
-        n = store.d["counters"]["squad"]
-        store.save()
+        n = next_guild_ticket_number(guild.id, "squad")
     else:
         n = number
     name, vc_name = f"squad-{n:03d}", f"Squad {n:03d}"
@@ -4675,7 +4744,11 @@ def squad_ticket_view(st, ping=False):
     if ping:
         view.add_item(discord.ui.TextDisplay(" ".join(f"<@{p['discord_id']}>" for team in st["teams"] for p in team)))
     c = discord.ui.Container(accent_colour=SQUAD_COLOUR if status == "open" else GREY)
-    c.add_item(discord.ui.TextDisplay(f"## Squad Up Ticket #{st['number']:03d} | {squad_format(st['size'])}"))
+    title = discord.ui.TextDisplay(f"## Squad Up Ticket #{st['number']:03d} | {squad_format(st['size'])}")
+    if status == "open":
+        c.add_item(discord.ui.Section(title, accessory=TicketEditButton("squad", st["channel_id"])))
+    else:
+        c.add_item(title)
     if st.get("banner"):
         gallery = discord.ui.MediaGallery()
         gallery.add_item(media="attachment://squad_banner.jpg")
@@ -5675,7 +5748,7 @@ class Rivalz(commands.Bot):
         self.add_dynamic_items(ChallengeButton, TicketButton, ReopenButton, OpenGankButton, LbButton, LbPage, LbSelect, LbJump,
                                SpectateButton, LogSpectatorsButton, RemoveSpectatorButton,
                                SquadLobbyButton, SquadTicketButton, SquadInviteButton, TryoutButton,
-                               TryoutReapplyButton, SquadReopenButton, MatchSpectateButton)
+                               TryoutReapplyButton, SquadReopenButton, MatchSpectateButton, TicketEditButton)
         self.add_view(PingPreferencesView())
         self.add_view(PanelView())   # keeps the panel working after a restart
         await self.tree.sync()
@@ -5776,6 +5849,7 @@ class Rivalz(commands.Bot):
     async def on_guild_join(self, guild: discord.Guild):
         gcfg(guild.id)
         store.save()
+        await ensure_readme(guild)
         if is_authorized(guild.id):   # the server is already set up (its data was kept): just repair and repost
             try:
                 await build_guild(guild)
@@ -6962,12 +7036,99 @@ async def lb_loop():
 # ============================================================ /authorize + /build
 
 
+SUPPORT_SERVER_ID = 150723760209120871
+SUPPORT_INVITE_URL = os.getenv("SUPPORT_INVITE_URL", "").strip()
+
+
+def support_server_url():
+    # The server page works for existing members. A public invite is needed for new members.
+    if SUPPORT_INVITE_URL:
+        try:
+            url = urlparse(SUPPORT_INVITE_URL)
+            if url.scheme == "https" and (
+                (url.hostname == "discord.gg" and len(url.path.strip("/")) > 0)
+                or (url.hostname in ("discord.com", "www.discord.com") and url.path.startswith("/invite/"))
+            ):
+                return SUPPORT_INVITE_URL
+        except ValueError:
+            pass
+    return f"https://discord.com/channels/{SUPPORT_SERVER_ID}"
+
+
+def readme_view():
+    buttons = []
+    if DEVELOPER_URL:
+        buttons.append(discord.ui.Button(label="Developer Profile", url=DEVELOPER_URL))
+    buttons.append(discord.ui.Button(label="Support Server", url=support_server_url()))
+    owner = bot.get_user(OWNER_ID) if OWNER_ID else None
+    developer = f"`Developer: {owner.name if owner else OWNER_ID}`" if OWNER_ID else "`Developer: not configured`"
+    return build_card("Rivalz", [
+        "Rivalz helps your server run Duels, Squad Up and Tryouts, track results and manage match tickets.",
+        developer,
+    ], buttons=buttons)
+
+
+async def ensure_readme(guild):
+    try:
+        cfg = gcfg(guild.id)
+        channel = guild.get_channel(cfg.get("readme_channel", 0))
+        if not isinstance(channel, discord.TextChannel):
+            channel = discord.utils.find(lambda c: c.name == "read-me", guild.text_channels)
+        if not channel:
+            channel = await guild.create_text_channel("read-me", reason="Rivalz welcome card")
+        message_id = cfg.get("readme_message")
+        message = None
+        if message_id and cfg.get("readme_channel") == channel.id:
+            try:
+                message = await channel.fetch_message(message_id)
+            except discord.NotFound:
+                pass
+        if message:
+            await message.edit(view=readme_view(), allowed_mentions=NO_PING)
+        else:
+            message = await channel.send(view=readme_view(), allowed_mentions=NO_PING)
+        cfg["readme_channel"], cfg["readme_message"] = channel.id, message.id
+        store.save()
+    except Exception as exc:
+        print(f"Could not prepare read-me in {guild.id}: {exc!r}")
+
+
+def next_guild_ticket_number(gid, mode):
+    cfg = gcfg(gid)
+    counters = cfg.setdefault("ticket_counters", {})
+    if mode not in counters:
+        collections = [
+            store.d["tickets"].values(),
+            store.d.get("archive", {}).values(),
+            squad_tickets().values(),
+            store.d.get("squad_archive", {}).values(),
+            tryout_tickets().values(),
+            store.d.get("tryout_archive", []),
+        ]
+        previous = []
+        for collection in collections:
+            for item in collection:
+                if item.get("guild_id") != gid:
+                    continue
+                item_mode = item.get("mode") or ("squad" if "teams" in item else "tryout" if "players" in item else "")
+                if item_mode == mode and item.get("number") is not None:
+                    previous.append(int(item["number"]))
+        row = DB.execute("SELECT MAX(n) FROM matches WHERE g = ? AND m = ?", (gid, mode)).fetchone()
+        if row and row[0] is not None:
+            previous.append(int(row[0]))
+        counters[mode] = max(previous, default=0)
+    counters[mode] += 1
+    store.save()
+    return counters[mode]
+
+
+
 async def tell_owner(text):
     try:
         owner = await bot.fetch_user(OWNER_ID)
         await owner.send(text)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"Could not notify the developer: {exc!r}")
 
 
 async def build_guild(guild):
@@ -7054,6 +7215,15 @@ async def build_guild(guild):
         chs["tryout_log"] = configured_trylog.id
     else:
         await text("tryout_log", "tryout-logs", main, private, "Tryout ticket logs.", move=False)
+    for key, name, fixed_id, topic in (
+        ("tryout_anncs", "tryout-anncs", TRYOUT_CHANNEL_ID, "Open regional Tryouts."),
+        ("tryout_results", "tryouts-result", TRYOUT_RESULT_CHANNEL_ID, "Tryout results and ranks."),
+    ):
+        existing = guild.get_channel(fixed_id)
+        if isinstance(existing, discord.TextChannel):
+            chs[key] = existing.id
+        else:
+            await text(key, name, main, read_only, topic, move=False)
     await text("duel_lb", "duel-leaderboard", main, read_only, "Duel leaderboard, ranked by wins.")
     # Ongoing-Ping: the channel that announces live matches + the role that gets pinged for them
     adopt_legacy_extras(guild)  # your original server keeps its existing channel and role
@@ -7183,6 +7353,124 @@ async def spectate_match_cmd(interaction: discord.Interaction, mode: str, number
 
 
 
+def ticket_edit_record(mode, cid, uid):
+    if mode == "duel":
+        t = store.d["tickets"].get(str(cid))
+        people = (t or {}).get("p", [])
+    elif mode == "squad":
+        t = squad_tickets().get(str(cid))
+        people = [p for team in (t or {}).get("teams", []) for p in team]
+    else:
+        t = tryout_tickets().get(str(cid))
+        people = ([(t or {}).get("host")] + (t or {}).get("players", [])) if t else []
+    player = next((p for p in people if p and p["discord_id"] == uid), None)
+    shared = mode != "tryout" or bool(t and t["host"]["discord_id"] == uid)
+    return t, player, shared
+
+
+_TICKET_EDIT_LOCKS = {}
+
+
+class TicketEditButton(discord.ui.DynamicItem[discord.ui.Button],
+                       template=r"rv:edit:(?P<mode>duel|squad|tryout):(?P<cid>\d+)"):
+    def __init__(self, mode, cid):
+        self.mode, self.cid = mode, int(cid)
+        super().__init__(discord.ui.Button(label="Edit", style=discord.ButtonStyle.secondary,
+                                           custom_id=f"rv:edit:{mode}:{cid}"))
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match, /):
+        return cls(match["mode"], int(match["cid"]))
+
+    async def callback(self, interaction):
+        t, player, shared = ticket_edit_record(self.mode, self.cid, interaction.user.id)
+        if not t or t["status"] != "open" or interaction.guild_id != t["guild_id"]:
+            return await safe_reply(interaction, "This ticket is no longer open.")
+        if not player:
+            return await safe_reply(interaction, "Only ticket participants can edit.")
+        await interaction.response.send_modal(TicketEditModal(self.mode, self.cid, t, player, shared))
+
+
+class TicketEditModal(discord.ui.Modal):
+    def __init__(self, mode, cid, t, player, shared):
+        super().__init__(title="Edit Ticket", timeout=600)
+        self.mode, self.cid, self.shared = mode, cid, shared
+        self.username = discord.ui.TextInput(default=player["roblox_name"], min_length=3, max_length=20)
+        self.add_item(discord.ui.Label(text="Your Roblox Username", component=self.username))
+        if shared:
+            self.server = discord.ui.TextInput(default=server_url(t.get("server")) or None,
+                                                placeholder="Roblox server link", max_length=400)
+            self.setting = discord.ui.TextInput(default=str(t["minutes"] if mode == "tryout" else t["rounds"]),
+                                                 max_length=4)
+            self.add_item(discord.ui.Label(text="Server Link", component=self.server))
+            self.add_item(discord.ui.Label(text="Duration (minutes)" if mode == "tryout" else "First To (rounds)",
+                                           component=self.setting))
+
+    async def on_submit(self, interaction):
+        await interaction.response.defer(ephemeral=True)
+        server = None
+        number = None
+        if self.shared:
+            server = parse_server_link(self.server.value)
+            if not server:
+                return await notice(interaction, "Invalid Server Link", SERVER_HELP)
+            raw = self.setting.value.strip()
+            maximum = 1440 if self.mode == "tryout" else MAX_ROUNDS
+            if not raw.isdecimal() or not 1 <= int(raw) <= maximum:
+                return await notice(interaction, "Invalid Value", f"> Enter a number from 1 to {maximum}.")
+            number = int(raw)
+        rb = await bot.roblox.user_by_name(self.username.value.strip())
+        if not rb:
+            return await notice(interaction, "Not Found", "> That Roblox username was not found.")
+        try:
+            avatars = await bot.roblox.avatars([rb["id"]])
+            avatar = avatars.get(rb["id"])
+        except Exception:
+            avatar = None
+        lock = _TICKET_EDIT_LOCKS.setdefault((self.mode, self.cid), asyncio.Lock())
+        async with lock:
+            t, player, shared = ticket_edit_record(self.mode, self.cid, interaction.user.id)
+            if not t or not player or t["status"] != "open" or interaction.guild_id != t["guild_id"]:
+                return await notice(interaction, "Ticket Closed", "> This ticket can no longer be edited.")
+            if self.shared and not shared:
+                return await notice(interaction, "Not Allowed", "> You cannot edit these settings.")
+            if self.shared and self.mode != "tryout" and any(
+                score is not None and score > number for score in t.get("scores", [])
+            ):
+                return await notice(interaction, "Invalid Rounds", "> Rounds cannot be below an existing score.")
+            player.update(roblox_id=rb["id"], roblox_name=rb["name"], roblox_display=rb["display"], avatar=avatar)
+            squad_save_profile(interaction.user.id, rb)
+            if self.shared:
+                t["server"] = server
+                t["minutes" if self.mode == "tryout" else "rounds"] = number
+            store.save()
+            if self.mode == "duel":
+                await refresh_ticket(t)
+            elif self.mode == "tryout":
+                await refresh_tryout(t)
+            else:
+                await refresh_squad_edit_banner(t)
+        await interaction.followup.send("Ticket updated.", ephemeral=True)
+
+
+async def refresh_squad_edit_banner(st):
+    try:
+        channel = bot.get_channel(st["channel_id"]) or await bot.fetch_channel(st["channel_id"])
+        message = await channel.fetch_message(st["message_id"])
+        banner = None
+        if st.get("banner"):
+            try:
+                banner = await squad_banner_file(st)
+            except Exception as exc:
+                print(f"Could not redraw edited squad banner: {exc!r}")
+        kept = [a for a in message.attachments if not banner or a.filename != "squad_banner.jpg"]
+        await message.edit(view=squad_ticket_view(st), attachments=kept + ([banner] if banner else []),
+                           allowed_mentions=NO_PING)
+    except discord.HTTPException as exc:
+        print(f"Could not refresh edited squad ticket: {exc!r}")
+
+
+
 def member_tryout_rank(gid, uid):
     tickets = list(tryout_tickets().values()) + list(store.d.get("tryout_archive", []))
     matches = [(int(t.get("ended_at") or t.get("created") or 0), t["results"][str(uid)])
@@ -7217,41 +7505,63 @@ class PingPreferenceSelect(discord.ui.Select):
         else:
             options = [discord.SelectOption(label="Duel", value="match:duel"),
                        discord.SelectOption(label="Squad Up", value="match:spar")]
-            label = "Choose Duel and Spar alerts"
+            label = "Choose Duel and Squad Up alerts"
         super().__init__(placeholder=label, custom_id=f"rv:pingprefs:{group}",
                          min_values=0, max_values=len(options), options=options)
 
     async def callback(self, interaction):
-        if not interaction.guild:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
             return await safe_reply(interaction, "Use this panel in a server.")
+        await interaction.response.defer(ephemeral=True)
+        role_names = ({f"region:{r}": f"{r} Tryout Ping" for r in TRYOUT_REGIONS}
+                      if self.group == "region" else
+                      {"match:duel": "Duel Ping", "match:spar": "Squad Up Ping"})
+        chosen = set(self.values) & set(role_names)
+        guild = interaction.guild
+        roles = {key: discord.utils.find(lambda r, name=name: r.name.casefold() == name.casefold(), guild.roles)
+                 for key, name in role_names.items()}
+        missing = [role_names[key] for key in chosen if roles[key] is None]
+        if missing:
+            return await interaction.followup.send(
+                "Missing notification roles: " + ", ".join(missing) + ". Ask the owner to run /build.", ephemeral=True)
+        member = interaction.user
+        add = [role for key, role in roles.items() if key in chosen and role and role not in member.roles]
+        remove = [role for key, role in roles.items() if key not in chosen and role and role in member.roles]
+        try:
+            if add:
+                await member.add_roles(*add, reason="Member selected notification roles")
+            if remove:
+                await member.remove_roles(*remove, reason="Member cleared notification roles")
+        except discord.HTTPException as exc:
+            print(f"Could not update notification roles: {exc!r}")
+            return await interaction.followup.send(
+                "I couldn't finish updating your roles. Please try again or ask the server owner.", ephemeral=True)
         records = ping_preferences(interaction.guild_id)
-        uid = str(interaction.user.id)
+        uid = str(member.id)
         current = set(records.get(uid, []))
         prefix = "region:" if self.group == "region" else "match:"
         current = {v for v in current if not v.startswith(prefix)}
-        current.update(self.values)
+        current.update(chosen)
         records[uid] = sorted(current)
         store.save()
-        readable = ", ".join(v.split(":", 1)[1] for v in sorted(current)) or "None"
-        await interaction.response.send_message(f"Your alerts are now: {readable}.", ephemeral=True)
+        readable = ", ".join(role_names[key] for key in sorted(chosen)) or "None"
+        await interaction.followup.send(f"Your selected roles for this menu: {readable}.", ephemeral=True)
 
 
 class PingPreferencesView(discord.ui.LayoutView):
     def __init__(self):
         super().__init__(timeout=None)
-        c = discord.ui.Container()
-        c.add_item(discord.ui.TextDisplay(
-            "## Ping Preferences\nChoose your alerts separately. Each menu replaces that group. "
-            "Clear a menu to remove its alerts."))
-        c.add_item(discord.ui.TextDisplay("**Match alerts**"))
+        self.add_item(discord.ui.TextDisplay(
+            "## Ping Preferences\nChoose your notification roles separately. "
+            "Clear a menu to remove its roles."))
+        self.add_item(discord.ui.TextDisplay("**Match alerts**"))
         row = discord.ui.ActionRow()
         row.add_item(PingPreferenceSelect("match"))
-        c.add_item(row)
-        c.add_item(discord.ui.TextDisplay("**Regional Tryout alerts**"))
+        self.add_item(row)
+        self.add_item(discord.ui.TextDisplay("**Regional Tryout alerts**"))
         row = discord.ui.ActionRow()
         row.add_item(PingPreferenceSelect("region"))
-        c.add_item(row)
-        self.add_item(c)
+        self.add_item(row)
 
 
 @bot.tree.command(name="pings", description="Post the notification preference panel.")
@@ -7268,8 +7578,7 @@ async def build_tryout_extras(guild, created, kept):
         kept.append("Tryout rank roles checked")
     except discord.HTTPException as exc:
         created.append(f"Could not finish Tryout rank roles: {exc.code}")
-    for region in TRYOUT_REGIONS:
-        name = f"{region} Tryout Ping"
+    for name in [*(f"{region} Tryout Ping" for region in TRYOUT_REGIONS), "Duel Ping", "Squad Up Ping"]:
         if discord.utils.find(lambda r: r.name.casefold() == name.casefold(), guild.roles):
             continue
         try:
@@ -7347,6 +7656,7 @@ async def build(interaction: discord.Interaction):
                             f"> Discord refused one of the channels: `{exc.status} / {exc.code}: {exc.text}`\n"
                             "> Check that Rivalz has **Manage Channels**, **Manage Roles**, **View Channel**, **Send Messages**, **Embed Links** and **Attach Files**, then run `/build` again.")
     await build_tryout_extras(guild, created, kept)
+    await ensure_readme(guild)
     for label, task in (("Matchmaking panel", lambda: post_panel(guild)),
                         ("Leaderboards", lambda: refresh_leaderboards(guild, repost=True))):
         try:
