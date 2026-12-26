@@ -1670,6 +1670,7 @@ async def post_ongoing(t):
         msg = await chan.send(view=ongoing_view(t, role_id), allowed_mentions=mentions)
         t["ongoing_msg"] = msg.id
         store.save()
+        await notify_ping_preferences(chan, t["guild_id"], "match:duel", msg.jump_url)
     except Exception as exc:
         print(f"Could not post the ongoing ping: {exc!r}")
 
@@ -3236,6 +3237,8 @@ TRYOUT_CHANNEL_ID = env_int("TRYOUT_ANNOUNCE_CHANNEL_ID", 1586316466414817332)  
 TRYOUT_COLOUR = 0x5865F2
 TRYOUT_RESULT_CHANNEL_ID = env_int("TRYOUT_RESULT_CHANNEL_ID", 1586346547480760390)
 TRYOUT_REAPPLY_SECONDS = 7 * 24 * 60 * 60
+TRYOUT_LOG_CHANNEL_ID = env_int("TRYOUT_LOG_CHANNEL_ID", 1586352705578864700)
+SQUAD_RESULT_CHANNEL_ID = env_int("SQUAD_RESULT_CHANNEL_ID", 1586360735393517588)
 TRYOUT_MAX = 10   # participants per tryout
 TRYOUT_RANKS = tuple(f"{n} {tier}" for n in range(1, 4) for tier in ("High", "Medium", "Low", "Weak"))
 _TRYOUT_LOCK = asyncio.Lock()
@@ -3260,7 +3263,10 @@ async def tryout_named_channel(gid, name):
 
 async def tryout_log(t, event, by_id=None):
     try:
-        chan = await tryout_named_channel(t["guild_id"], "tryout-logs")
+        guild = bot.get_guild(t["guild_id"])
+        chan = guild.get_channel(TRYOUT_LOG_CHANNEL_ID) if guild else None
+        if not isinstance(chan, discord.TextChannel):
+            chan = await tryout_named_channel(t["guild_id"], "tryout-logs")
         people = "\n".join(f"> [{md(p['roblox_name'])}]({profile_url(p)}) · <@{p['discord_id']}>"
                            + (f" · {t['results'][str(p['discord_id'])]}" if str(p["discord_id"]) in t["results"] else "")
                            for p in t["players"]) or "> No participants"
@@ -3270,7 +3276,7 @@ async def tryout_log(t, event, by_id=None):
             sections.append(f"**{event} by:** <@{by_id}> · <t:{int(time.time())}:F>")
         sections.append(people)
         buttons = []
-        if event != "Deleted":
+        if not event.startswith("Deleted"):
             buttons.append(discord.ui.Button(label="Open Ticket",
                 url=f"https://discord.com/channels/{t['guild_id']}/{t['channel_id']}"))
         view = build_card(f"Tryout #{t['number']:03d} {event}", sections, accent=GREY, buttons=buttons or None)
@@ -3571,7 +3577,7 @@ def tryout_view(t):
 
 
 def tryout_announce_view(t):
-    is_open = t["status"] == "open"
+    is_open = t["status"] == "open" and not t.get("deleted")
     view = discord.ui.LayoutView(timeout=None)
     if is_open and t.get("ping_role"):
         view.add_item(discord.ui.TextDisplay(f"<@&{t['ping_role']}>"))
@@ -3583,21 +3589,30 @@ def tryout_announce_view(t):
         gallery.add_item(media="attachment://tryout-anncs.gif")
         c.add_item(gallery)
     c.add_item(discord.ui.Separator())
-    c.add_item(discord.ui.TextDisplay(
-        f"> **Host:** <@{t['host']['discord_id']}>\n> **Region:** `{t.get('region', '-')}`\n"
-        f"> **Duration:** `{t['minutes']} minutes`\n> **Started:** <t:{t['created']}:R>"))
+    if t.get("deleted"):
+        c.add_item(discord.ui.TextDisplay(
+            f"> **Host:** <@{t['host']['discord_id']}>\n> **Duration:** `{t['minutes']} minutes`"))
+    else:
+        c.add_item(discord.ui.TextDisplay(
+            f"> **Host:** <@{t['host']['discord_id']}>\n> **Region:** `{t.get('region', '-')}`\n"
+            f"> **Duration:** `{t['minutes']} minutes`\n> **Started:** <t:{t['created']}:R>"))
     players = t["players"]
     slots = max(0, TRYOUT_MAX - len(players))
     listing = "\n".join(
         f"> [{md(p['roblox_name'])}]({profile_url(p)}) · <@{p['discord_id']}>"
         for p in players
-    ) or "> Waiting for players to join."
-    c.add_item(discord.ui.TextDisplay(
-        f"### Participants `{len(players)}/{TRYOUT_MAX}`\n{listing}\n**Slots left:** `{slots}`"))
+    ) or ("> No participants." if t.get("deleted") else "> Waiting for players to join.")
+    if t.get("deleted"):
+        c.add_item(discord.ui.TextDisplay(f"### Participants\n{listing}"))
+    else:
+        c.add_item(discord.ui.TextDisplay(
+            f"### Participants `{len(players)}/{TRYOUT_MAX}`\n{listing}\n**Slots left:** `{slots}`"))
     if is_open and slots:
-        add_buttons(c, [TryoutButton("join", t["channel_id"])])
+        add_buttons(c, [TryoutButton("join", t["channel_id"]),
+                        MatchSpectateButton(t["guild_id"], "tryout", t["number"])])
     elif is_open:
         c.add_item(discord.ui.TextDisplay("-# This tryout is full."))
+        add_buttons(c, [MatchSpectateButton(t["guild_id"], "tryout", t["number"])])
     view.add_item(c)
     return view
 
@@ -3698,6 +3713,7 @@ async def create_tryout(guild, host, server, minutes, region):
                 everyone=False, users=False, roles=[discord.Object(id=t["ping_role"])] if t["ping_role"] else False))
             t["announce_channel"], t["announce_msg"] = chan.id, sent.id
             store.save()
+            await notify_ping_preferences(chan, guild.id, "region:" + region, sent.jump_url)
         except discord.HTTPException as exc:
             print(f"Could not announce the tryout: {exc!r}")
     await tryout_log(t, "Opened")
@@ -3898,6 +3914,8 @@ class TryoutButton(discord.ui.DynamicItem[discord.ui.Button],
         if not await guard(interaction, t["guild_id"]):
             return
         act, user = self.act, interaction.user
+        if act == "end" and user.id != t["host"]["discord_id"]:
+            return await notice(interaction, "Not Allowed", "> Only the tryout host can end this tryout.")
         if act == "join":
             if t["status"] != "open":
                 return await notice(interaction, "Tryout Closed", "> This tryout has ended.", accent=GREY)
@@ -3950,6 +3968,7 @@ class TryoutButton(discord.ui.DynamicItem[discord.ui.Button],
         await interaction.response.send_message("Deleting this tryout in 5 seconds.")
         archive = store.d.setdefault("tryout_archive", [])
         archive.append(dict(t))
+        await refresh_tryout_announce(dict(t, deleted=True))
         await tryout_log(t, "Deleted", by_id=user.id)
         del archive[:-300]
         tryout_tickets().pop(str(self.cid), None)
@@ -5004,6 +5023,7 @@ async def sqh_end(interaction, st):
     st["ended_by"] = interaction.user.id
     store.save()
     await interaction.response.edit_message(view=squad_ticket_view(st))
+    await clear_squad_lobby(st)
     await post_squad_result(st)
     await squad_log(st, "Ended")
 
@@ -5016,6 +5036,7 @@ async def sqh_delete(interaction, st):
     await interaction.response.send_message(view=build_card(
         "Ticket Deleting", ["> This ticket and its voice channel will be removed in `5` seconds."], accent=GREY))
     guild = interaction.guild
+    await clear_squad_lobby(st)
     archived = dict(st, deleted_by=interaction.user.id, deleted_at=int(time.time()))
     archive = store.d.setdefault("squad_archive", {})
     archive_key = uuid.uuid4().hex[:8]
@@ -5071,7 +5092,14 @@ async def post_squad_result(st):
         print(f"Could not draw the squad result banner: {exc!r}")
         banner = None
     try:
-        message = await send_cfg(st["guild_id"], "results", squad_result_view(st, order, winner, bool(banner)), file=banner)
+        guild = bot.get_guild(st["guild_id"])
+        channel = guild.get_channel(SQUAD_RESULT_CHANNEL_ID) if guild else None
+        if isinstance(channel, discord.TextChannel):
+            message = await send_to(channel.id, squad_result_view(st, order, winner, bool(banner)), file=banner)
+        elif cfg_channel_id(st["guild_id"], "squad_results"):
+            message = await send_cfg(st["guild_id"], "squad_results", squad_result_view(st, order, winner, bool(banner)), file=banner)
+        else:
+            message = await send_cfg(st["guild_id"], "results", squad_result_view(st, order, winner, bool(banner)), file=banner)
         if message:
             st["result_url"] = message.jump_url
             store.save()
@@ -5554,6 +5582,7 @@ async def create_lobby(interaction: discord.Interaction, cfg: dict, rounds: int)
     L["message_id"] = msg.id
     squad_lobbies()[lid] = L
     store.save()
+    await notify_ping_preferences(chan, interaction.guild_id, "match:spar", msg.jump_url)
 
     undelivered = []
     if manual:       # first to accept: every rival gets a DM invite, the first to press Accept is Captain B
@@ -5639,7 +5668,8 @@ class Rivalz(commands.Bot):
         self.add_dynamic_items(ChallengeButton, TicketButton, ReopenButton, OpenGankButton, LbButton, LbPage, LbSelect, LbJump,
                                SpectateButton, LogSpectatorsButton, RemoveSpectatorButton,
                                SquadLobbyButton, SquadTicketButton, SquadInviteButton, TryoutButton,
-                               TryoutReapplyButton, SquadReopenButton)
+                               TryoutReapplyButton, SquadReopenButton, MatchSpectateButton)
+        self.add_view(PingPreferencesView())
         self.add_view(PanelView())   # keeps the panel working after a restart
         await self.tree.sync()
         expiry_loop.start()
@@ -5731,7 +5761,7 @@ class Rivalz(commands.Bot):
             del store.d["tryout_archive"][:-300]
             store.save()
             await tryout_log(removed_tryout, "Deleted manually")
-            await refresh_tryout_announce(dict(removed_tryout, status="ended"))
+            await refresh_tryout_announce(dict(removed_tryout, status="ended", deleted=True))
         t = store.d["tickets"].get(str(getattr(channel, "id", 0)))
         if t and t.get("ongoing_msg"):  # a ticket removed by hand: take its live card down too
             await clear_ongoing(t)
@@ -6954,17 +6984,28 @@ async def build_guild(guild):
 
     async def category(key, name, overwrites):
         c = guild.get_channel(cats[key]) if cats.get(key) else None
+        if not isinstance(c, discord.CategoryChannel):
+            c = discord.utils.find(lambda x: x.name.casefold() == name.casefold(), guild.categories)
         if isinstance(c, discord.CategoryChannel):
+            cats[key] = c.id
             kept.append(f"Category **{c.name}**")
             return c
-        c = await guild.create_category(name, overwrites=overwrites, reason="Rivalz /build")
+        try:
+            c = await guild.create_category(name, overwrites=overwrites, reason="Rivalz /build")
+        except discord.HTTPException as exc:
+            print(f"Could not create category {name}: {exc!r}")
+            created.append(f"Could not create category {name}")
+            return None
         cats[key] = c.id
         created.append(f"Category **{c.name}**")
         return c
 
-    async def text(key, name, parent, overwrites, topic, move=True):
+    async def text(key, name, parent, overwrites, topic, move=False):
         c = guild.get_channel(chs[key]) if chs.get(key) else None
+        if not isinstance(c, discord.TextChannel):
+            c = discord.utils.find(lambda x: x.name.casefold() == name.casefold(), guild.text_channels)
         if isinstance(c, discord.TextChannel):
+            chs[key] = c.id
             if move and parent and c.category_id != parent.id:  # e.g. an old LEADERBOARDS category: pull it into the main one
                 try:
                     await c.edit(category=parent, sync_permissions=False, reason="Rivalz /build")
@@ -6974,7 +7015,12 @@ async def build_guild(guild):
                     pass
             kept.append(c.mention)
             return c
-        c = await guild.create_text_channel(name, category=parent, overwrites=overwrites, topic=topic, reason="Rivalz /build")
+        try:
+            c = await guild.create_text_channel(name, category=parent, overwrites=overwrites, topic=topic, reason="Rivalz /build")
+        except discord.HTTPException as exc:
+            print(f"Could not create channel {name}: {exc!r}")
+            created.append(f"Could not create channel {name}")
+            return None
         chs[key] = c.id
         created.append(c.mention)
         return c
@@ -6989,8 +7035,18 @@ async def build_guild(guild):
     await text("squad_lobby", "squad-lobby", main, read_only,
                "Squad Up lobbies and round selections. Use the Join button to fill a team.", move=False)
     await text("results", "results", main, read_only, "Finished match results.")
+    configured_squad_results = guild.get_channel(SQUAD_RESULT_CHANNEL_ID)
+    if isinstance(configured_squad_results, discord.TextChannel):
+        chs["squad_results"] = configured_squad_results.id
+    else:
+        await text("squad_results", "squad-results", main, read_only, "Squad Up results.", move=False)
     await text("log", "match-logs", main, private, "Rivalz ticket logs (staff only).")
     await text("squad_log", "squad-logs", main, private, "Squad Up ticket logs.", move=False)
+    configured_trylog = guild.get_channel(TRYOUT_LOG_CHANNEL_ID)
+    if isinstance(configured_trylog, discord.TextChannel):
+        chs["tryout_log"] = configured_trylog.id
+    else:
+        await text("tryout_log", "tryout-logs", main, private, "Tryout ticket logs.", move=False)
     await text("duel_lb", "duel-leaderboard", main, read_only, "Duel leaderboard, ranked by wins.")
     # Ongoing-Ping: the channel that announces live matches + the role that gets pinged for them
     adopt_legacy_extras(guild)  # your original server keeps its existing channel and role
@@ -7033,6 +7089,187 @@ def fmt_uptime(seconds: float) -> str:
     h, r = divmod(r, 3600)
     m, sec = divmod(r, 60)
     return f"{d}d {h}h {m}m {sec}s" if d else f"{h}h {m}m {sec}s"
+
+
+async def clear_squad_lobby(st):
+    lid = st.get("lobby")
+    lobby = squad_lobbies().get(lid) if lid else None
+    if not lobby:
+        return
+    try:
+        channel = bot.get_channel(lobby["channel_id"]) or await bot.fetch_channel(lobby["channel_id"])
+        if lobby.get("message_id"):
+            await channel.get_partial_message(lobby["message_id"]).delete()
+    except discord.NotFound:
+        pass
+    except discord.HTTPException as exc:
+        print(f"Could not remove squad lobby message: {exc!r}")
+        return
+    squad_lobbies().pop(lid, None)
+    store.save()
+
+
+def find_spectated_match(gid, mode, number):
+    tickets = tryout_tickets().values() if mode == "tryout" else squad_tickets().values()
+    return next((t for t in tickets if t["guild_id"] == gid and t["number"] == number), None)
+
+
+def match_spectator_card(gid, mode, number):
+    t = find_spectated_match(gid, mode, number)
+    if not t:
+        return build_card("Spectating", ["> This ticket is no longer available."], accent=GREY)
+    sections = [f"**Status:** {t['status'].title()}"]
+    if mode == "tryout":
+        sections.append(f"**Region:** {t.get('region', '-')} · **Participants:** {len(t['players'])}/{TRYOUT_MAX}")
+        sections.append("\n".join(
+            f"> [{md(p['roblox_name'])}]({profile_url(p)})"
+            + (f" · {t['results'][str(p['discord_id'])]}" if str(p["discord_id"]) in t["results"] else "")
+            for p in t["players"]) or "> Waiting for participants.")
+        title = "Tryout"
+    else:
+        sections.append(f"**Format:** {squad_format(t['size'])} · **Rounds:** {rounds_text(t['rounds'])}")
+        for i, team in enumerate(t["teams"]):
+            score = t["scores"][i]
+            sections.append(f"**{SQUAD_TEAMS[i]}** · Score: {score if score is not None else '—'}\n"
+                            + "\n".join(f"> [{md(p['roblox_name'])}]({profile_url(p)})" for p in team))
+        title = "Squad Up"
+    return build_card(f"{title} #{number:03d} Spectator", sections, accent=TRYOUT_COLOUR,
+                      buttons=[MatchSpectateButton(gid, mode, number, refresh=True)])
+
+
+class MatchSpectateButton(discord.ui.DynamicItem[discord.ui.Button],
+                         template=r"rv:watch:(?P<gid>\d+):(?P<mode>tryout|squad):(?P<num>\d+):(?P<refresh>[01])"):
+    def __init__(self, gid, mode, number, refresh=False):
+        self.gid, self.mode, self.number, self.refresh = int(gid), mode, int(number), refresh
+        super().__init__(discord.ui.Button(label="Refresh" if refresh else "Spectate",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"rv:watch:{gid}:{mode}:{number}:{int(refresh)}"))
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match, /):
+        return cls(int(match["gid"]), match["mode"], int(match["num"]), match["refresh"] == "1")
+
+    async def callback(self, interaction):
+        if interaction.guild_id != self.gid:
+            return await safe_reply(interaction, "Use this button in the original server.")
+        if not await guard(interaction, self.gid):
+            return
+        view = match_spectator_card(self.gid, self.mode, self.number)
+        if self.refresh:
+            await interaction.response.edit_message(view=view, allowed_mentions=NO_PING)
+        else:
+            await interaction.response.send_message(view=view, ephemeral=True, allowed_mentions=NO_PING)
+
+
+@bot.tree.command(name="spectate", description="View a Tryout or Squad Up scoreboard.")
+@app_commands.guild_only()
+@app_commands.choices(mode=[app_commands.Choice(name="Tryout", value="tryout"),
+                            app_commands.Choice(name="Squad Up", value="squad")])
+async def spectate_match_cmd(interaction: discord.Interaction, mode: str, number: int):
+    if not await guard(interaction, interaction.guild_id):
+        return
+    if number < 1 or mode not in ("tryout", "squad"):
+        return await notice(interaction, "Invalid Ticket", "> Choose a valid ticket number.")
+    await interaction.response.send_message(
+        view=match_spectator_card(interaction.guild_id, mode, number),
+        ephemeral=True, allowed_mentions=NO_PING)
+
+
+
+def member_tryout_rank(gid, uid):
+    tickets = list(tryout_tickets().values()) + list(store.d.get("tryout_archive", []))
+    matches = [(int(t.get("ended_at") or t.get("created") or 0), t["results"][str(uid)])
+               for t in tickets if (gid is None or t.get("guild_id") == gid)
+               and str(uid) in t.get("results", {})]
+    return max(matches, key=lambda x: x[0])[1] if matches else "Unranked"
+
+
+def ping_preferences(gid):
+    return store.d.setdefault("ping_preferences", {}).setdefault(str(gid), {})
+
+
+async def notify_ping_preferences(channel, gid, key, url):
+    try:
+        users = [int(uid) for uid, choices in ping_preferences(gid).items()
+                 if key in choices]
+        for start in range(0, len(users), 30):
+            batch = users[start:start + 30]
+            await channel.send(" ".join(f"<@{uid}>" for uid in batch) + f" · {url}",
+                               allowed_mentions=discord.AllowedMentions(
+                                   everyone=False, roles=False, users=[discord.Object(id=u) for u in batch]))
+    except discord.HTTPException as exc:
+        print(f"Could not send opt-in notifications: {exc!r}")
+
+
+class PingPreferenceSelect(discord.ui.Select):
+    def __init__(self, group):
+        self.group = group
+        if group == "region":
+            options = [discord.SelectOption(label=f"{r} Tryout", value=f"region:{r}") for r in TRYOUT_REGIONS]
+            label = "Choose regional Tryout alerts"
+        else:
+            options = [discord.SelectOption(label="Duel", value="match:duel"),
+                       discord.SelectOption(label="Spar / Squad Up", value="match:spar")]
+            label = "Choose Duel and Spar alerts"
+        super().__init__(placeholder=label, custom_id=f"rv:pingprefs:{group}",
+                         min_values=0, max_values=len(options), options=options)
+
+    async def callback(self, interaction):
+        if not interaction.guild:
+            return await safe_reply(interaction, "Use this panel in a server.")
+        records = ping_preferences(interaction.guild_id)
+        uid = str(interaction.user.id)
+        current = set(records.get(uid, []))
+        prefix = "region:" if self.group == "region" else "match:"
+        current = {v for v in current if not v.startswith(prefix)}
+        current.update(self.values)
+        records[uid] = sorted(current)
+        store.save()
+        readable = ", ".join(v.split(":", 1)[1] for v in sorted(current)) or "None"
+        await interaction.response.send_message(f"Your alerts are now: {readable}.", ephemeral=True)
+
+
+class PingPreferencesView(discord.ui.LayoutView):
+    def __init__(self):
+        super().__init__(timeout=None)
+        c = discord.ui.Container(accent_colour=TRYOUT_COLOUR)
+        c.add_item(discord.ui.TextDisplay(
+            "## Ping Preferences\nChoose your alerts separately. Each menu replaces that group. "
+            "Clear a menu to remove its alerts."))
+        c.add_item(discord.ui.TextDisplay("**Match alerts**"))
+        row = discord.ui.ActionRow()
+        row.add_item(PingPreferenceSelect("match"))
+        c.add_item(row)
+        c.add_item(discord.ui.TextDisplay("**Regional Tryout alerts**"))
+        row = discord.ui.ActionRow()
+        row.add_item(PingPreferenceSelect("region"))
+        c.add_item(row)
+        self.add_item(c)
+
+
+@bot.tree.command(name="pings", description="Post the notification preference panel.")
+@app_commands.guild_only()
+async def pings_cmd(interaction: discord.Interaction):
+    if not await guard(interaction, interaction.guild_id):
+        return
+    await interaction.response.send_message(view=PingPreferencesView(), allowed_mentions=NO_PING)
+
+
+async def build_tryout_extras(guild, created, kept):
+    try:
+        await ensure_rank_roles(guild)
+        kept.append("Tryout rank roles checked")
+    except discord.HTTPException as exc:
+        created.append(f"Could not finish Tryout rank roles: {exc.code}")
+    for region in TRYOUT_REGIONS:
+        name = f"{region} Tryout Ping"
+        if discord.utils.find(lambda r: r.name.casefold() == name.casefold(), guild.roles):
+            continue
+        try:
+            role = await guild.create_role(name=name, reason="Rivalz Tryout notifications")
+            created.append(f"Role {role.name}")
+        except discord.HTTPException as exc:
+            created.append(f"Could not create {name}: {exc.code}")
 
 
 @bot.tree.command(name="ping", description="Check that Rivalz is online and how fast it responds.")
@@ -7102,9 +7339,15 @@ async def build(interaction: discord.Interaction):
         return await notice(interaction, "Build Failed",
                             f"> Discord refused one of the channels: `{exc.status} / {exc.code}: {exc.text}`\n"
                             "> Check that Rivalz has **Manage Channels**, **Manage Roles**, **View Channel**, **Send Messages**, **Embed Links** and **Attach Files**, then run `/build` again.")
-    await post_panel(guild)
-    await refresh_leaderboards(guild, repost=True)
-    sections = [["> Rivalz is built and running in this server."]]
+    await build_tryout_extras(guild, created, kept)
+    for label, task in (("Matchmaking panel", lambda: post_panel(guild)),
+                        ("Leaderboards", lambda: refresh_leaderboards(guild, repost=True))):
+        try:
+            await task()
+        except Exception as exc:
+            print(f"{label} refresh failed: {exc!r}")
+            created.append(f"Could not refresh {label}")
+    sections = [["> Rivalz build finished. Check the lists below for details."]]
     if created:
         sections.append(["**Created**"] + [f"> {x}" for x in created])
     if kept:
@@ -7487,7 +7730,7 @@ def stats_for(uid: int, view: str):
 class StatsView(discord.ui.LayoutView):
     """Member stats card: the member's own avatar and Duel stats. No buttons."""
 
-    def __init__(self, asker_id: int, user, current: str = "overall"):
+    def __init__(self, asker_id: int, user, current: str = "overall", guild_id=None):
         super().__init__(timeout=None)
         self.asker_id, self.user, self.message = asker_id, user, None
         name = getattr(user, "display_name", None) or getattr(user, "global_name", None) or user.name
@@ -7501,6 +7744,7 @@ class StatsView(discord.ui.LayoutView):
             f"**Wins:** `{w}`",
             f"**Losses:** `{l}`",
             f"**Win Rate:** `{win_rate_text(w, l)}`",
+            f"**Tryout Rank:** `{member_tryout_rank(guild_id, user.id)}`",
         ]
         container = discord.ui.Container(accent_colour=STATS_BLACK)
         container.add_item(discord.ui.Section(head, discord.ui.TextDisplay("\n".join(body)),
@@ -7518,7 +7762,7 @@ member_group = app_commands.Group(name="member", description="Member tools.")
 async def member_stats_cmd(interaction: discord.Interaction, member: discord.User = None):
     await interaction.response.defer()
     target = member or interaction.user
-    view = StatsView(interaction.user.id, target)
+    view = StatsView(interaction.user.id, target, guild_id=interaction.guild_id)
     view.message = await interaction.followup.send(view=view, wait=True, allowed_mentions=discord.AllowedMentions.none())
 
 
@@ -7556,7 +7800,7 @@ async def member_stats_text(message: discord.Message):
             target = (message.guild.get_member(ref.author.id) if message.guild else None) or ref.author
         else:
             target = message.author
-    view = StatsView(message.author.id, target)
+    view = StatsView(message.author.id, target, guild_id=message.guild.id if message.guild else None)
     view.message = await message.reply(view=view, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
 
 
