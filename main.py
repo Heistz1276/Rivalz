@@ -660,6 +660,81 @@ def ticket_jump(t) -> str:
     return f"https://discord.com/channels/{t['guild_id']}/{t['channel_id']}"
 
 
+# The opened Duel card uses a rendered information panel for the two-column layout.
+_DUEL_AVATAR_CACHE = {}
+
+
+def render_duel_info(t, avatars):
+    from PIL import Image, ImageDraw
+    im = Image.new("RGB", (1200, 430), (45, 47, 51))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle((0, 0, 694, 429), radius=22, fill=(33, 35, 38))
+    d.rounded_rectangle((710, 0, 1199, 429), radius=22, fill=(33, 35, 38))
+
+    def label(x, y, value, size, colour, max_width=400, weight="medium"):
+        font, value = _fit_text(d, str(value), weight, size, max_width, min_size=15)
+        d.text((x, y), value, font=font, fill=colour)
+
+    for i, player in enumerate(t["p"]):
+        y = 24 + i * 207
+        colour = (235, 77, 69) if i == 0 else (75, 135, 250)
+        d.rounded_rectangle((22, y + 7, 178, y + 163), radius=18, fill=(67, 81, 113) if i == 0 else (104, 70, 80))
+        pic = _rounded_avatar(avatars[i], 156, 18, player.get("roblox_name") or "?", (67, 81, 113) if i == 0 else (104, 70, 80))
+        im.paste(pic, (22, y + 7), pic)
+        title = "Challenger" if i == 0 else "Rival"
+        d.rounded_rectangle((201, y + 6, 344 if i == 0 else 284, y + 40), radius=16, fill=colour)
+        label(215, y + 9, title, 20, (255, 255, 255), 130, "bold")
+        label(201, y + 49, player.get("roblox_display") or player["roblox_name"], 33, (245, 245, 247), 467, "bold")
+        label(201, y + 96, "@" + player["roblox_name"], 24, (60, 185, 245), 467)
+        label(201, y + 134, "Discord ID: " + str(player["discord_id"]), 19, (173, 178, 190), 467)
+    d.line((22, 215, 670, 215), fill=(70, 73, 78), width=2)
+
+    label(737, 23, "Match Info", 32, (245, 245, 247), 420, "bold")
+    rows = [("Mode", MODES[t["mode"]]["name"]), ("Rounds", rounds_text(t["rounds"])),
+            ("Status", STATUS_TEXT[t["status"]])]
+    if t.get("server"):
+        rows.append(("Server", server_label(t["server"]) + " set"))
+    for i, (key, val) in enumerate(rows):
+        y = 78 + i * 49
+        label(737, y, key, 23, (169, 175, 185), 145, "bold")
+        label(900, y, val, 23, (239, 240, 243), 267)
+    d.line((737, 292, 1170, 292), fill=(70, 73, 78), width=2)
+    label(737, 306, "Scoreboard", 30, (245, 245, 247), 420, "bold")
+    scores = ["-" if x is None else str(x) for x in t["scores"]]
+    label(737, 365, t["p"][0]["roblox_name"], 22, (235, 77, 69), 137, "bold")
+    label(882, 365, scores[0] + "  -  " + scores[1], 23, (235, 237, 240), 100, "bold")
+    label(991, 365, t["p"][1]["roblox_name"], 22, (75, 135, 250), 180, "bold")
+    out = io.BytesIO()
+    im.save(out, "PNG", optimize=True)
+    return out.getvalue()
+
+
+async def duel_info_file(t):
+    try:
+        async def avatar(p):
+            url = p.get("avatar")
+            if not url:
+                return None
+            if url not in _DUEL_AVATAR_CACHE:
+                try:
+                    data = await asyncio.wait_for(download_bytes(url, 5_000_000), timeout=4)
+                except asyncio.TimeoutError:
+                    data = None
+                if data:
+                    if len(_DUEL_AVATAR_CACHE) >= 128:
+                        _DUEL_AVATAR_CACHE.pop(next(iter(_DUEL_AVATAR_CACHE)))
+                    _DUEL_AVATAR_CACHE[url] = data
+                return data
+            return _DUEL_AVATAR_CACHE[url]
+
+        pictures = await asyncio.gather(*(avatar(p) for p in t["p"]))
+        data = await asyncio.to_thread(render_duel_info, t, pictures)
+        return discord.File(io.BytesIO(data), filename="duel_info.png")
+    except Exception as exc:
+        print(f"Could not render the Duel information panel: {exc!r}")
+        return None
+
+
 # ============================================================ ticket card
 def ticket_view(t, ping=False):
     m = MODES[t["mode"]]
@@ -676,27 +751,36 @@ def ticket_view(t, ping=False):
         gallery.add_item(media="attachment://duel.gif")
         c.add_item(gallery)
 
-    for i, (label, dot, p) in enumerate((("Challenger", "\U0001F534", p0), ("Rival", "\U0001F535", p1))):
-        c.add_item(discord.ui.Separator())
-        body = discord.ui.TextDisplay(
-            f"{dot} **{label}**\n"
-            f"### [{md(p['roblox_display'])}]({profile_url(p)})\n"
-            f"[@{md(p['roblox_name'])}]({profile_url(p)}) | <@{p['discord_id']}>")
-        if p.get("avatar"):   # the player's Roblox picture
-            c.add_item(discord.ui.Section(body, accessory=discord.ui.Thumbnail(p["avatar"])))
-        else:
-            c.add_item(body)
+    if status == "open" and t.get("duel_panel"):
+        gallery = discord.ui.MediaGallery()
+        gallery.add_item(media="attachment://duel_info.png")
+        c.add_item(gallery)
+        # Keep player links and mentions usable outside the rendered panel.
+        c.add_item(discord.ui.TextDisplay(
+            f"[{md(p0['roblox_name'])}]({profile_url(p0)}) | <@{p0['discord_id']}>  •  "
+            f"[{md(p1['roblox_name'])}]({profile_url(p1)}) | <@{p1['discord_id']}>"))
+    else:
+        for i, (label, dot, p) in enumerate((("Challenger", "\U0001F534", p0), ("Rival", "\U0001F535", p1))):
+            c.add_item(discord.ui.Separator())
+            body = discord.ui.TextDisplay(
+                f"{dot} **{label}**\n"
+                f"### [{md(p['roblox_display'])}]({profile_url(p)})\n"
+                f"[@{md(p['roblox_name'])}]({profile_url(p)}) | <@{p['discord_id']}>")
+            if p.get("avatar"):   # the player's Roblox picture
+                c.add_item(discord.ui.Section(body, accessory=discord.ui.Thumbnail(p["avatar"])))
+            else:
+                c.add_item(body)
 
-    info = (
-        "### Match Info\n"
-        f"> **Mode:** `{m['name']}`\n"
-        f"> **Rounds:** `{rounds_text(t['rounds'])}`\n"
-        f"> **Status:** `{STATUS_TEXT[status]}`")
-    if t.get("server"):
-        info += f"\n> **Server:** `{server_label(t['server'])} set`"
-    c.add_item(discord.ui.Separator())
-    c.add_item(discord.ui.TextDisplay(info))
-    c.add_item(discord.ui.TextDisplay(f"### Scoreboard\n> {scoreboard(t)}"))
+        info = (
+            "### Match Info\n"
+            f"> **Mode:** `{m['name']}`\n"
+            f"> **Rounds:** `{rounds_text(t['rounds'])}`\n"
+            f"> **Status:** `{STATUS_TEXT[status]}`")
+        if t.get("server"):
+            info += f"\n> **Server:** `{server_label(t['server'])} set`"
+        c.add_item(discord.ui.Separator())
+        c.add_item(discord.ui.TextDisplay(info))
+        c.add_item(discord.ui.TextDisplay(f"### Scoreboard\n> {scoreboard(t)}"))
 
     if status != "open":
         c.add_item(discord.ui.Separator())
@@ -743,6 +827,15 @@ def ticket_view(t, ping=False):
 async def refresh_ticket(t):
     try:
         channel = bot.get_channel(t["channel_id"]) or await bot.fetch_channel(t["channel_id"])
+        if t["status"] == "open":
+            panel = await duel_info_file(t)
+            if panel:
+                message = await channel.fetch_message(t["message_id"])
+                kept = [a for a in message.attachments if a.filename != "duel_info.png"]
+                t["duel_panel"] = True
+                await message.edit(view=ticket_view(t), attachments=kept + [panel])
+                return
+            t["duel_panel"] = False
         await channel.get_partial_message(t["message_id"]).edit(view=ticket_view(t))
     except discord.HTTPException as exc:
         print(f"Could not refresh ticket card: {exc!r}")
@@ -1138,16 +1231,15 @@ async def create_ticket(guild: discord.Guild, ch, number=None):
         "spectators": [], "ongoing_msg": None, "msgs": 0, "notice_msg": None,
     }
     t["banner"] = bool(DUEL_GIF)
+    panel = await duel_info_file(t)
+    t["duel_panel"] = panel is not None
+    files = ([discord.File(DUEL_GIF, filename="duel.gif")] if t["banner"] else []) + ([panel] if panel else [])
     try:
-        if t["banner"]:
-            msg = await channel.send(view=ticket_view(t, ping=True), file=discord.File(DUEL_GIF, filename="duel.gif"))
-        else:
-            msg = await channel.send(view=ticket_view(t, ping=True))
-    except discord.HTTPException as exc:   # the gif could not be uploaded: open the ticket without the banner
-        if not t["banner"]:
-            raise
-        print(f"Could not attach duel.gif, opening the ticket without it: {exc!r}")
+        msg = await channel.send(view=ticket_view(t, ping=True), **({"files": files} if files else {}))
+    except discord.HTTPException as exc:
+        print(f"Could not attach the Duel artwork, opening the ticket without it: {exc!r}")
         t["banner"] = False
+        t["duel_panel"] = False
         msg = await channel.send(view=ticket_view(t, ping=True))
     t["message_id"] = msg.id
     store.d["tickets"][str(channel.id)] = t
