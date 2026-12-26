@@ -7576,8 +7576,8 @@ async def pings_cmd(interaction: discord.Interaction):
 
 async def build_tryout_extras(guild, created, kept):
     # Each role is independent, so a failed creation does not skip the rest.
-    names = [*TRYOUT_RANKS, *(f"{region} Tryout Ping" for region in TRYOUT_REGIONS),
-             "Duel Ping", "Squad Up Ping"]
+        names = [*TRYOUT_RANKS, *(f"{region} Tryout Ping" for region in TRYOUT_REGIONS),
+             "Duel Ping", "Squad Up Ping", "Tryout Manager"]
     for name in names:
         role = discord.utils.find(lambda r: r.name.casefold() == name.casefold(), guild.roles)
         if role:
