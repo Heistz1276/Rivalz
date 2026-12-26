@@ -3272,31 +3272,125 @@ async def tryout_player(user_id, rb) -> dict:
             "avatar": avatars.get(rb["roblox_id"])}
 
 
+TRYOUT_GIF = find_asset("tryout.gif")   # the banner on every Tryout ticket
+_TRYOUT_DRAW_LOCK = asyncio.Lock()
+
+
+def render_tryout_info(t, host_pic, pictures):
+    """Two cards: host + details on the left, participants on the right."""
+    from PIL import Image, ImageDraw
+    players = t["players"]
+    cols = 1 if len(players) <= 4 else 2
+    rows = max(1, math.ceil(len(players) / cols))
+    height = max(540, 96 + rows * 108)
+    im = Image.new("RGB", (1200, height), (45, 47, 51))
+    d = ImageDraw.Draw(im)
+    for box in ((0, 0, 489, height - 1), (505, 0, 1199, height - 1)):
+        d.rounded_rectangle(box, radius=22, fill=(33, 35, 38))
+
+    def label(x, y, value, size, colour, width, weight="medium"):
+        font, value = _fit_text(d, str(value), weight, size, width, min_size=14)
+        d.text((x, y), value, font=font, fill=colour)
+
+    def face(x, y, size, data, name):
+        pic = _rounded_avatar(data, size, size // 8, name, (67, 81, 113))
+        im.paste(pic, (x, y), pic)
+
+    host = t["host"]
+    d.rounded_rectangle((24, 22, 118, 56), radius=16, fill=(88, 101, 242))
+    label(43, 25, "Host", 20, (255, 255, 255), 70, "bold")
+    face(24, 74, 150, host_pic, host["roblox_name"])
+    label(192, 90, host["roblox_display"], 31, (245, 245, 247), 280, "bold")
+    label(192, 138, "@" + host["roblox_name"], 23, (60, 185, 245), 280)
+    label(192, 178, "Discord ID: " + str(host["discord_id"]), 18, (173, 178, 190), 280)
+    d.line((24, 252, 466, 252), fill=(70, 73, 78), width=2)
+    label(24, 272, "Tryout Info", 30, (245, 245, 247), 440, "bold")
+    details = [("Duration", f"{t['minutes']} minutes"), ("Status", STATUS_TEXT[t["status"]]),
+               ("Server", server_label(t["server"]) + " set"), ("Players", f"{len(players)} of {TRYOUT_MAX}")]
+    for i, (key, val) in enumerate(details):
+        label(24, 332 + i * 47, key, 23, (169, 175, 185), 150, "bold")
+        label(192, 332 + i * 47, val, 23, (239, 240, 243), 280)
+
+    label(529, 22, "Participants", 30, (245, 245, 247), 440, "bold")
+    if not players:
+        label(529, 92, "Waiting for players to join.", 23, (169, 175, 185), 600)
+    width = 660 // cols
+    for i, p in enumerate(players):
+        col, row = i % cols, i // cols
+        x, y = 529 + col * width, 84 + row * 108
+        face(x, y, 92, pictures[i], p["roblox_name"])
+        text_x, room = x + 108, width - 120
+        label(text_x, y + 6, p["roblox_display"], 24, (245, 245, 247), room, "bold")
+        label(text_x, y + 39, "@" + p["roblox_name"], 19, (60, 185, 245), room)
+        rank = t["results"].get(str(p["discord_id"]))
+        label(text_x, y + 66, rank or "No result yet", 18, (246, 212, 66) if rank else (130, 136, 148), room)
+    out = io.BytesIO()
+    im.save(out, "PNG", optimize=True)
+    return out.getvalue()
+
+
+async def tryout_info_file(t):
+    try:
+        async def picture(p):
+            url = p.get("avatar")
+            if not url:
+                return None
+            if url not in _DUEL_AVATAR_CACHE:
+                try:
+                    data = await asyncio.wait_for(download_bytes(url, 5_000_000), timeout=4)
+                except asyncio.TimeoutError:
+                    data = None
+                if not data:
+                    return None
+                if len(_DUEL_AVATAR_CACHE) >= 128:
+                    _DUEL_AVATAR_CACHE.pop(next(iter(_DUEL_AVATAR_CACHE)))
+                _DUEL_AVATAR_CACHE[url] = data
+            return _DUEL_AVATAR_CACHE[url]
+
+        host_pic, *pictures = await asyncio.gather(*(picture(p) for p in [t["host"]] + t["players"]))
+        data = await asyncio.to_thread(render_tryout_info, t, host_pic, pictures)
+        return discord.File(io.BytesIO(data), filename="tryout_info.png")
+    except Exception as exc:
+        print(f"Could not render the tryout panel: {exc!r}")
+        return None
+
+
 def tryout_view(t):
     host, is_open = t["host"], t["status"] == "open"
     view = discord.ui.LayoutView(timeout=None)
     c = discord.ui.Container(accent_colour=TRYOUT_COLOUR if is_open else GREY)
     c.add_item(discord.ui.TextDisplay(f"## Tryout Ticket #{t['number']:03d}"))
-    c.add_item(discord.ui.Separator())
-    body = discord.ui.TextDisplay(
-        f"**Tryout Host**\n### [{md(host['roblox_display'])}]({profile_url(host)})\n"
-        f"[@{md(host['roblox_name'])}]({profile_url(host)}) | <@{host['discord_id']}>")
-    if host.get("avatar"):
-        c.add_item(discord.ui.Section(body, accessory=discord.ui.Thumbnail(host["avatar"])))
-    else:
-        c.add_item(body)
-    c.add_item(discord.ui.Separator())
-    c.add_item(discord.ui.TextDisplay(
-        f"### Tryout Info\n> **Duration:** `{t['minutes']} minutes`\n"
-        f"> **Status:** `{STATUS_TEXT[t['status']]}`\n> **Server:** `{server_label(t['server'])} set`"))
-    lines = [f"### Participants `{len(t['players'])}/{TRYOUT_MAX}`"]
-    for p in t["players"]:
-        rank = t["results"].get(str(p["discord_id"]))
-        lines.append(f"> <@{p['discord_id']}> (`@{esc(p['roblox_name'])}`)" + (f" - **{rank}**" if rank else ""))
-    if not t["players"]:
-        lines.append("> Waiting for players to join.")
-    c.add_item(discord.ui.Separator())
-    c.add_item(discord.ui.TextDisplay("\n".join(lines)))
+    if t.get("banner"):
+        gallery = discord.ui.MediaGallery()
+        gallery.add_item(media="attachment://tryout.gif")
+        c.add_item(gallery)
+    if t.get("panel"):
+        gallery = discord.ui.MediaGallery()
+        gallery.add_item(media="attachment://tryout_info.png")
+        c.add_item(gallery)
+        links = [f"[{md(p['roblox_name'])}]({profile_url(p)}) | <@{p['discord_id']}>" for p in [host] + t["players"]]
+        c.add_item(discord.ui.TextDisplay("  •  ".join(links)))
+    else:                       # plain text layout if the picture could not be drawn
+        c.add_item(discord.ui.Separator())
+        body = discord.ui.TextDisplay(
+            f"**Tryout Host**\n### [{md(host['roblox_display'])}]({profile_url(host)})\n"
+            f"[@{md(host['roblox_name'])}]({profile_url(host)}) | <@{host['discord_id']}>")
+        if host.get("avatar"):
+            c.add_item(discord.ui.Section(body, accessory=discord.ui.Thumbnail(host["avatar"])))
+        else:
+            c.add_item(body)
+        c.add_item(discord.ui.Separator())
+        c.add_item(discord.ui.TextDisplay(
+            f"### Tryout Info\n> **Duration:** `{t['minutes']} minutes`\n"
+            f"> **Status:** `{STATUS_TEXT[t['status']]}`\n> **Server:** `{server_label(t['server'])} set`"))
+        lines = [f"### Participants `{len(t['players'])}/{TRYOUT_MAX}`"]
+        for p in t["players"]:
+            rank = t["results"].get(str(p["discord_id"]))
+            lines.append(f"> <@{p['discord_id']}> (`@{esc(p['roblox_name'])}`)" + (f" - **{rank}**" if rank else ""))
+        if not t["players"]:
+            lines.append("> Waiting for players to join.")
+        c.add_item(discord.ui.Separator())
+        c.add_item(discord.ui.TextDisplay("\n".join(lines)))
     if is_open:
         timeline = (f"**Live Timer:** <t:{t['created']}:R>  |  "
                     f"**Scheduled End:** <t:{t['created'] + t['minutes'] * 60}:t>")
@@ -3339,8 +3433,14 @@ def tryout_announce_view(t):
 
 async def refresh_tryout(t):
     try:
-        channel = bot.get_channel(t["channel_id"]) or await bot.fetch_channel(t["channel_id"])
-        await channel.get_partial_message(t["message_id"]).edit(view=tryout_view(t), allowed_mentions=NO_PING)
+        async with _TRYOUT_DRAW_LOCK:
+            channel = bot.get_channel(t["channel_id"]) or await bot.fetch_channel(t["channel_id"])
+            message = await channel.fetch_message(t["message_id"])
+            panel = await tryout_info_file(t)
+            t["panel"] = panel is not None
+            kept = [f for f in message.attachments if f.filename != "tryout_info.png"]
+            await message.edit(view=tryout_view(t), attachments=kept + ([panel] if panel else []),
+                               allowed_mentions=NO_PING)
     except discord.HTTPException as exc:
         print(f"Could not refresh the tryout ticket: {exc!r}")
 
@@ -3377,7 +3477,13 @@ async def create_tryout(guild, host, server, minutes):
              "host": host, "server": server, "minutes": minutes, "created": int(time.time()), "ended_at": None,
              "status": "open", "players": [], "results": {}, "message_id": None,
              "announce_channel": None, "announce_msg": None}
-        msg = await channel.send(view=tryout_view(t))
+        t["banner"] = bool(TRYOUT_GIF)
+        panel = await tryout_info_file(t)
+        t["panel"] = panel is not None
+        files = [discord.File(TRYOUT_GIF, filename="tryout.gif")] if t["banner"] else []
+        files += [panel] if panel else []
+        msg = await channel.send(view=tryout_view(t), files=files, allowed_mentions=discord.AllowedMentions(
+            everyone=False, roles=False, users=True))
     except Exception:
         for made in (channel, vc):
             if made:
@@ -3600,7 +3706,8 @@ class TryoutButton(discord.ui.DynamicItem[discord.ui.Button],
                 return await notice(interaction, "Already Ended", "> This tryout has already ended.")
             t["status"], t["ended_at"] = "ended", int(time.time())
             store.save()
-            await interaction.response.edit_message(view=tryout_view(t), allowed_mentions=NO_PING)
+            await interaction.response.defer()
+            await refresh_tryout(t)
             if t.get("announce_msg"):
                 chan = await get_channel_safe(t["announce_channel"])
                 if chan:
