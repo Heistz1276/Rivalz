@@ -892,7 +892,7 @@ async def refresh_ticket(t):
         channel = bot.get_channel(t["channel_id"]) or await bot.fetch_channel(t["channel_id"])
         if t["status"] == "open":
             panel = await duel_info_file(t)
-            banner = await duel_banner_file() if t.get("banner") and t.get("duel_banner_version") != 2 else None
+            banner = await duel_banner_file() if t.get("banner") and t.get("duel_banner_version") != 4 else None
             if panel or banner:
                 message = await channel.fetch_message(t["message_id"])
                 replaced = {"duel_info.png"} if panel else set()
@@ -903,7 +903,7 @@ async def refresh_ticket(t):
                 await message.edit(view=ticket_view(t), attachments=kept + ([banner] if banner else []) + ([panel] if panel else []))
                 if banner:
                     t["wide_gif"] = True
-                    t["duel_banner_version"] = 2
+                    t["duel_banner_version"] = 4
                 store.save()
                 return
             t["duel_panel"] = False
@@ -915,7 +915,7 @@ async def refresh_ticket(t):
 async def refresh_wide_duel_banners():
     """Update older open Duel cards one at a time after startup."""
     for t in list(store.d["tickets"].values()):
-        if t.get("status") == "open" and t.get("banner") and t.get("duel_banner_version") != 2:
+        if t.get("status") == "open" and t.get("banner") and t.get("duel_banner_version") != 4:
             try:
                 await refresh_ticket(t)
             except Exception as exc:
@@ -1313,7 +1313,7 @@ async def create_ticket(guild: discord.Guild, ch, number=None):
     banner = await duel_banner_file()
     t["banner"] = banner is not None
     t["wide_gif"] = banner is not None
-    t["duel_banner_version"] = 2 if banner else 0
+    t["duel_banner_version"] = 4 if banner else 0
     panel = await duel_info_file(t)
     t["duel_panel"] = panel is not None
     files = ([banner] if banner else []) + ([panel] if panel else [])
@@ -7037,7 +7037,7 @@ async def lb_loop():
 
 
 SUPPORT_SERVER_ID = 150723760209120871
-SUPPORT_INVITE_URL = os.getenv("SUPPORT_INVITE_URL", "").strip()
+SUPPORT_INVITE_URL = os.getenv("SUPPORT_INVITE_URL", "https://discord.gg/TWRDs6YgzB").strip()
 
 
 def support_server_url():
