@@ -3304,7 +3304,7 @@ class HelpButton(discord.ui.Button):
 
 
 # ============================================================ Tryouts
-TRYOUT_HOST_ROLE_ID = env_int("TRYOUT_HOST_ROLE_ID", 1586266655846178937)
+TRYOUT_HOST_ROLE_ID = env_int("TRYOUT_HOST_ROLE_ID", 1580473757414203463)
 TRYOUT_REGIONS = ("Ind", "SG", "EU", "NA", "SA")   # pings the role named "<region> Tryout Ping"
 TRYOUT_CHANNEL_ID = env_int("TRYOUT_ANNOUNCE_CHANNEL_ID", 1586316466414817332)   # Tryout Anncs
 TRYOUT_COLOUR = 0x5865F2
