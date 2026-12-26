@@ -4858,7 +4858,7 @@ def render_squad_banner(left: dict, right: dict) -> bytes:
     return out.getvalue()
 
 
-async def squad_banner_file(st, order=(0, 1), winner=None):
+async def squad_banner_file(st, order=(0, 1), winner=None, compact=False):
     """The team screen as a discord.File. order = which team goes left / right."""
     caps = st.get("captains") or [None, None]
     teams = [sorted(team, key=lambda p, c=caps[i]: p["discord_id"] != c)[:5] for i, team in enumerate(st["teams"])]
@@ -4874,6 +4874,13 @@ async def squad_banner_file(st, order=(0, 1), winner=None):
         title = "WINNERS" if winner == i else SQUAD_TEAMS[i].upper()
         sides.append({"letter": "AB"[i], "title": title, "players": players})
     jpg = await asyncio.to_thread(render_squad_banner, *sides)
+    if compact:
+        from PIL import Image
+        with Image.open(io.BytesIO(jpg)) as image:
+            image = image.resize((image.width, round(image.height * 2 / 3)), Image.Resampling.LANCZOS)
+            output = io.BytesIO()
+            image.save(output, format="JPEG", quality=90, optimize=True)
+            jpg = output.getvalue()
     return discord.File(io.BytesIO(jpg), filename="squad_banner.jpg")
 
 
@@ -5087,7 +5094,7 @@ async def post_squad_result(st):
     winner = None if s0 is None or s1 is None or s0 == s1 else (0 if s0 > s1 else 1)
     order = (1, 0) if winner == 1 else (0, 1)
     try:
-        banner = await squad_banner_file(st, order, winner)
+        banner = await squad_banner_file(st, order, winner, compact=True)
     except Exception as exc:
         print(f"Could not draw the squad result banner: {exc!r}")
         banner = None
@@ -7209,7 +7216,7 @@ class PingPreferenceSelect(discord.ui.Select):
             label = "Choose regional Tryout alerts"
         else:
             options = [discord.SelectOption(label="Duel", value="match:duel"),
-                       discord.SelectOption(label="Spar / Squad Up", value="match:spar")]
+                       discord.SelectOption(label="Squad Up", value="match:spar")]
             label = "Choose Duel and Spar alerts"
         super().__init__(placeholder=label, custom_id=f"rv:pingprefs:{group}",
                          min_values=0, max_values=len(options), options=options)
@@ -7232,7 +7239,7 @@ class PingPreferenceSelect(discord.ui.Select):
 class PingPreferencesView(discord.ui.LayoutView):
     def __init__(self):
         super().__init__(timeout=None)
-        c = discord.ui.Container(accent_colour=TRYOUT_COLOUR)
+        c = discord.ui.Container()
         c.add_item(discord.ui.TextDisplay(
             "## Ping Preferences\nChoose your alerts separately. Each menu replaces that group. "
             "Clear a menu to remove its alerts."))
