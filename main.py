@@ -1007,6 +1007,8 @@ async def log_closed(t, by_id):
         [field("Result", result_text(t)),
          field("Score", scores_plain(t)),
          field("Duration", match_duration(t)),
+         f"**Created:** <t:{int(t['created'])}:F>",
+         f"**Closed:** <t:{int(t.get('ended_at') or time.time())}:F>",
          f"**Ended By:** <@{by_id}>"],
         ["-# Check the full result in the results channel."],
         ["-# Rivalz"],
@@ -3309,11 +3311,16 @@ TRYOUT_REGIONS = ("Ind", "SG", "EU", "NA", "SA")   # pings the role named "<regi
 TRYOUT_CHANNEL_ID = env_int("TRYOUT_ANNOUNCE_CHANNEL_ID", 1586316466414817332)   # Tryout Anncs
 TRYOUT_COLOUR = 0x5865F2
 TRYOUT_RESULT_CHANNEL_ID = env_int("TRYOUT_RESULT_CHANNEL_ID", 1586346547480760390)
-TRYOUT_REAPPLY_SECONDS = 7 * 24 * 60 * 60
+TRYOUT_REAPPLY_SECONDS = 3 * 24 * 60 * 60
 TRYOUT_LOG_CHANNEL_ID = env_int("TRYOUT_LOG_CHANNEL_ID", 1586352705578864700)
 SQUAD_RESULT_CHANNEL_ID = env_int("SQUAD_RESULT_CHANNEL_ID", 1586360735393517588)
 TRYOUT_MAX = 10   # participants per tryout
-TRYOUT_RANKS = tuple(f"{n} {tier}" for n in range(1, 4) for tier in ("High", "Medium", "Low", "Weak"))
+TRYOUT_TIERS = tuple(f"{n} {tier}" for n in range(1, 4) for tier in ("High", "Mid", "Low"))
+TRYOUT_FORMS = ("Strong", "Stable", "Weak")
+TRYOUT_RANKS = tuple(f"{tier} | {form} |" for tier in TRYOUT_TIERS for form in TRYOUT_FORMS)
+# Old rank name -> new rank name. Old roles are renamed, so members keep them.
+OLD_RANKS = {f"{n} {old}": f"{n} {new} |" for n in range(1, 4) for old, new in (
+    ("High", "High | Stable"), ("Medium", "Mid | Stable"), ("Low", "Low | Stable"), ("Weak", "Low | Weak"))}
 _TRYOUT_LOCK = asyncio.Lock()
 _TRYOUT_ROLE_LOCK = asyncio.Lock()
 
@@ -3340,13 +3347,25 @@ async def tryout_log(t, event, by_id=None):
         chan = guild.get_channel(TRYOUT_LOG_CHANNEL_ID) if guild else None
         if not isinstance(chan, discord.TextChannel):
             chan = await tryout_named_channel(t["guild_id"], "tryout-logs")
-        people = "\n".join(f"> [{md(p['roblox_name'])}]({profile_url(p)}) · <@{p['discord_id']}>"
-                           + (f" · {t['results'][str(p['discord_id'])]}" if str(p["discord_id"]) in t["results"] else "")
+        def box(p):
+            name = f"{p['roblox_name']} (Display: {p.get('roblox_display') or p['roblox_name']})"
+            return f"`{name.replace('`', '')}`"
+
+        people = "\n".join(f"> {box(p)} <@{p['discord_id']}>"
+                           + (f"\n> Result: `{t['results'][str(p['discord_id'])]}`"
+                              if str(p["discord_id"]) in t["results"] else "")
                            for p in t["players"]) or "> No participants"
-        sections = [f"**Host:** <@{t['host']['discord_id']}>\n**Region:** {t['region']}\n"
-                    f"**Participants:** {len(t['players'])}/{TRYOUT_MAX}"]
+        times = [f"**Created:** <t:{t['created']}:F>"]
+        if t.get("ended_at"):
+            times.append(f"**Closed:** <t:{t['ended_at']}:F>")
+            times.append(f"**Duration:** `{fmt_duration(t['ended_at'] - t['created'])}`")
+        if event.startswith("Deleted"):
+            times.append(f"**Deleted:** <t:{int(time.time())}:F>")
+        sections = [f"**Host:** <@{t['host']['discord_id']}>\n**Host Roblox:** {box(t['host'])}\n"
+                    f"**Region:** {t['region']}\n**Participants:** {len(t['players'])}/{TRYOUT_MAX}",
+                    "\n".join(times)]
         if by_id:
-            sections.append(f"**{event} by:** <@{by_id}> · <t:{int(time.time())}:F>")
+            sections.append(f"**{event} by:** <@{by_id}>")
         sections.append(people)
         buttons = []
         if not event.startswith("Deleted"):
@@ -3361,7 +3380,19 @@ async def tryout_log(t, event, by_id=None):
         print(f"Tryout log failed: {exc!r}")
 
 
-async def publish_tryout_result(t, player, rank, role_id):
+def code_box(value) -> str:
+    return "```\n" + str(value).replace("`", "") + "\n```"
+
+
+def tryout_result_view(gid, number, uid, discord_name, roblox_name, role_id, rank, reapply):
+    return build_card(f"Tryout #{number:03d} Result", [
+        f"**Player:** <@{uid}>\n**Roblox**\n{code_box(roblox_name)}\n**Discord**\n{code_box(discord_name)}",
+        f"**Updated role:** <@&{role_id}> · **{rank}**",
+        f"**Re-apply:** <t:{reapply}:R>"
+    ], accent=TRYOUT_COLOUR, buttons=[TryoutReapplyButton(gid)])
+
+
+async def publish_tryout_result(t, player, rank, role_id, discord_name):
     try:
         guild = bot.get_guild(t["guild_id"])
         cid = cfg_channel_id(t["guild_id"], "tryout_results") or TRYOUT_RESULT_CHANNEL_ID
@@ -3371,14 +3402,62 @@ async def publish_tryout_result(t, player, rank, role_id):
         if not chan:
             print("Tryouts result channel not found.")
             return
-        view = build_card(f"Tryout #{t['number']:03d} Result", [
-            f"**Player:** <@{player['discord_id']}> · [{md(player['roblox_name'])}]({profile_url(player)})",
-            f"**Updated role:** <@&{role_id}> · **{rank}**",
-            f"**Re-apply:** <t:{tryout_next_apply(t['guild_id'], player['discord_id'])}:R>"
-        ], accent=TRYOUT_COLOUR, buttons=[TryoutReapplyButton(t["guild_id"])])
+        view = tryout_result_view(t["guild_id"], t["number"], player["discord_id"], discord_name,
+                                  player["roblox_name"], role_id, rank,
+                                  tryout_next_apply(t["guild_id"], player["discord_id"]))
         await send_to(chan.id, view)
     except Exception as exc:
         print(f"Tryout result announcement failed: {exc!r}")
+
+
+async def upgrade_tryout_data():
+    """Runs once per server: new rank names and the 3 day timer on everything already saved or posted."""
+    for t in [*tryout_tickets().values(), *store.d.get("tryout_archive", [])]:
+        for uid, rank in list(t.get("results", {}).items()):
+            t["results"][uid] = OLD_RANKS.get(rank, rank)
+    store.save()
+    done = store.d.setdefault("tryout_upgraded", [])
+    for guild in bot.guilds:
+        if guild.id in done or not is_authorized(guild.id):
+            continue
+        try:
+            await ensure_rank_roles(guild)
+            cid = cfg_channel_id(guild.id, "tryout_results") or TRYOUT_RESULT_CHANNEL_ID
+            chan = guild.get_channel(cid) or await tryout_named_channel(guild.id, "tryouts-result")
+            if not chan:
+                continue
+            count = 0
+            async for message in chan.history(limit=None):
+                if message.author.id != bot.user.id:
+                    continue
+                text = message_text(message.components)
+                title = re.search(r"Tryout #(\d+) Result", text)
+                uid = re.search(r"\*\*Player:\*\* <@!?(\d+)>", text)
+                roblox = re.search(r"\*\*Player:\*\*[^\n]*?\[(.+?)\]\(", text)
+                role = re.search(r"<@&(\d+)> · \*\*(.+?)\*\*", text)
+                when = re.search(r"Re-apply:\*\* <t:(\d+):R>", text)
+                if not (title and uid and roblox and role and when):
+                    continue   # not a result card, or already in the new format
+                user = await lookup_member_name(guild, int(uid[1]))
+                await message.edit(view=tryout_result_view(
+                    guild.id, int(title[1]), int(uid[1]), user, roblox[1].replace("\\", ""), int(role[1]),
+                    OLD_RANKS.get(role[2], role[2]),
+                    int(when[1]) - (7 * 86400 - TRYOUT_REAPPLY_SECONDS)), allowed_mentions=NO_PING)
+                count += 1
+            done.append(guild.id)
+            store.save()
+            print(f"Updated {count} old tryout results in {guild.name}.")
+        except Exception as exc:
+            print(f"Could not update old tryouts in {guild.name}: {exc!r}")
+    for t in list(tryout_tickets().values()):
+        await refresh_tryout(t)
+
+
+async def lookup_member_name(guild, uid) -> str:
+    try:
+        return (guild.get_member(uid) or await bot.fetch_user(uid)).name
+    except discord.HTTPException:
+        return "unknown"
 
 
 class TryoutReapplyButton(discord.ui.DynamicItem[discord.ui.Button],
@@ -3500,6 +3579,14 @@ async def ensure_rank_roles(guild) -> dict:
     """Creates any missing rank role (1 High ... 3 Weak) and returns {name: role}."""
     async with _TRYOUT_ROLE_LOCK:
         have = {r.name.lower(): r for r in guild.roles}
+        for old, new in OLD_RANKS.items():
+            role = have.get(old.lower())
+            if role is not None and new.lower() not in have:
+                try:
+                    await role.edit(name=new, reason="Rivalz new tryout ranks")
+                    have[new.lower()] = role
+                except discord.HTTPException as exc:
+                    print(f"Could not rename {old}: {exc!r}")
         roles = {}
         for name in TRYOUT_RANKS:
             role = have.get(name.lower())
@@ -3732,6 +3819,11 @@ async def refresh_tryout(t):
 
 async def create_tryout(guild, host, server, minutes, region):
     n = next_guild_ticket_number(guild.id, "tryout")
+    if not tryout_ping_role(guild, region):
+        try:
+            await guild.create_role(name=f"{region} Tryout Ping", reason="Rivalz regional ping")
+        except discord.HTTPException as exc:
+            print(f"Could not create the {region} ping role: {exc!r}")
     cat_id = gcfg(guild.id)["cat"].get("tickets")
     category = guild.get_channel(cat_id) if cat_id else None
     member = guild.get_member(host["discord_id"]) or await guild.fetch_member(host["discord_id"])
@@ -3785,8 +3877,20 @@ async def create_tryout(guild, host, server, minutes, region):
         try:
             t["announce_banner"] = bool(TRYOUT_ANNOUNCE_GIF)
             media = {"file": discord.File(TRYOUT_ANNOUNCE_GIF, filename="tryout-anncs.gif")} if TRYOUT_ANNOUNCE_GIF else {}
-            sent = await chan.send(view=tryout_announce_view(t), **media, allowed_mentions=discord.AllowedMentions(
-                everyone=False, users=False, roles=[discord.Object(id=t["ping_role"])] if t["ping_role"] else False))
+            role = guild.get_role(t["ping_role"]) if t["ping_role"] else None
+            opened = False   # a locked role cannot be pinged: unlock it just for this message
+            if role and not role.mentionable and not chan.permissions_for(guild.me).mention_everyone:
+                try:
+                    await role.edit(mentionable=True, reason="Rivalz tryout ping")
+                    opened = True
+                except discord.HTTPException as exc:
+                    print(f"Could not unlock {role.name}: {exc!r}")
+            try:
+                sent = await chan.send(view=tryout_announce_view(t), **media, allowed_mentions=discord.AllowedMentions(
+                    everyone=False, users=False, roles=[role] if role else False))
+            finally:
+                if opened:
+                    await role.edit(mentionable=False, reason="Rivalz tryout ping")
             t["announce_channel"], t["announce_msg"] = chan.id, sent.id
             store.save()
             await notify_ping_preferences(chan, guild.id, "region:" + region, sent.jump_url)
@@ -3917,17 +4021,20 @@ class TryoutResultModal(discord.ui.Modal):
             discord.SelectOption(label=names[p["discord_id"]][:100], value=str(p["discord_id"]),
                                  description=t["results"].get(str(p["discord_id"]), "No result yet"))
             for p in t["players"]])
-        self.rank = discord.ui.Select(placeholder="Choose their rank",
-                                      options=[discord.SelectOption(label=r, value=r) for r in TRYOUT_RANKS])
+        self.tier = discord.ui.Select(placeholder="Choose their tier",
+                                      options=[discord.SelectOption(label=r, value=r) for r in TRYOUT_TIERS])
+        self.form = discord.ui.Select(placeholder="Strong, Stable or Weak",
+                                      options=[discord.SelectOption(label=r, value=r) for r in TRYOUT_FORMS])
         self.add_item(discord.ui.Label(text="Participant", component=self.player))
-        self.add_item(discord.ui.Label(text="Result", component=self.rank))
+        self.add_item(discord.ui.Label(text="Tier", component=self.tier))
+        self.add_item(discord.ui.Label(text="Strength", component=self.form))
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
         t = tryout_tickets().get(str(self.cid))
         if not t or not can_run_tryout(t, interaction.user):
             return await notice(interaction, "Not Allowed", "> You cannot add results here.")
-        uid, rank = int(self.player.values[0]), self.rank.values[0]
+        uid, rank = int(self.player.values[0]), f"{self.tier.values[0]} | {self.form.values[0]} |"
         try:
             roles = await ensure_rank_roles(interaction.guild)
             member = await interaction.guild.fetch_member(uid)
@@ -3944,7 +4051,7 @@ class TryoutResultModal(discord.ui.Modal):
         store.save()
         player = next((p for p in t["players"] if p["discord_id"] == uid), None)
         if player:
-            await publish_tryout_result(t, player, rank, roles[rank].id)
+            await publish_tryout_result(t, player, rank, roles[rank].id, member.name)
         await refresh_tryout(t)
         left = sum(1 for p in t["players"] if str(p["discord_id"]) not in t["results"])
         await interaction.followup.send(f"Saved: <@{uid}> is **{rank}**. {left} participant(s) left.",
@@ -4691,6 +4798,9 @@ async def squad_log(st, what: str, deleted_by=None, archive_key=None):
             fields.append(f"**Opened:** <t:{int(st['created'])}:F>")
         else:
             fields.append(f"**Result:** `{esc(squad_result_text(st))}`")
+            fields.append(f"**Created:** <t:{int(st['created'])}:F>")
+            if st.get("ended_at"):
+                fields.append(f"**Closed:** <t:{int(st['ended_at'])}:F>")
         if deleted_by:
             fields.append(f"**Deleted by:** <@{deleted_by}>")
             fields.append(f"**Deleted:** <t:{int(st.get('deleted_at') or time.time())}:F>")
@@ -5805,6 +5915,7 @@ class Rivalz(commands.Bot):
                     except Exception as exc:
                         print(f"Could not refresh {guild.name} after the update: {exc!r}")
         asyncio.create_task(refresh_wide_duel_banners())
+        asyncio.create_task(upgrade_tryout_data())
         for t in list(store.d["tickets"].values()):  # an old ticket that was still waiting for a gank: finish it
             if t.get("status") == "ended":
                 ch_ = self.get_channel(t["channel_id"])
@@ -7576,7 +7687,11 @@ async def pings_cmd(interaction: discord.Interaction):
 
 async def build_tryout_extras(guild, created, kept):
     # Each role is independent, so a failed creation does not skip the rest.
-    names = [*TRYOUT_RANKS, *(f"{region} Tryout Ping" for region in TRYOUT_REGIONS),
+    try:
+        await ensure_rank_roles(guild)
+    except discord.HTTPException as exc:
+        created.append(f"Could not create the rank roles (Discord code {exc.code})")
+    names = [*(f"{region} Tryout Ping" for region in TRYOUT_REGIONS),
              "Duel Ping", "Squad Up Ping", "Tryout Manager"]
     for name in names:
         role = discord.utils.find(lambda r: r.name.casefold() == name.casefold(), guild.roles)
@@ -7631,8 +7746,8 @@ RIVALZ_UPDATE_SECTIONS = (
     ("Tryouts", "NEW FEATURE", (
         "Host Tryouts with a Roblox server link, region and duration.",
         "Up to 10 participants, with live slots in Tryout Anncs.",
-        "Assign 1–3 High, Medium, Low or Weak ranks.",
-        "Results, event logs and weekly re-application are included.",
+        "Assign 1–3 High, Mid or Low ranks as Strong, Stable or Weak.",
+        "Results, event logs and 3-day re-application are included.",
         "Only the host can end a Tryout.",
     )),
     ("Squad Up", "IMPROVED", (
