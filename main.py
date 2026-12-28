@@ -1286,9 +1286,9 @@ async def create_ticket(guild: discord.Guild, ch, number=None):
             guild.me: discord.PermissionOverwrite(view_channel=True, connect=True, speak=True, manage_channels=True),
         }
         for mem in members:
-            voice_ow[mem] = discord.PermissionOverwrite(view_channel=True, connect=True, speak=True)
+            voice_ow[mem] = player_voice_overwrite(guild)
         if staff_role:
-            voice_ow[staff_role] = discord.PermissionOverwrite(view_channel=True, connect=True, speak=True)
+            voice_ow[staff_role] = player_voice_overwrite(guild)
         vc = await guild.create_voice_channel(vc_name, category=category, overwrites=voice_ow,
                                               reason=f"Rivalz {m['name']} voice channel")
     except discord.HTTPException as exc:
@@ -1788,6 +1788,14 @@ def spectator_overwrite(upload=False):
         use_external_emojis=False, use_external_stickers=False, send_tts_messages=False)
 
 
+def player_voice_overwrite(guild):
+    """Players talk freely (no push-to-talk). The bot can only grant that if it has the permission itself."""
+    kw = {"view_channel": True, "connect": True, "speak": True}
+    if guild.me.guild_permissions.use_voice_activation:
+        kw["use_voice_activation"] = True
+    return safe_overwrite(**kw)
+
+
 def spectator_voice_overwrite():
     return safe_overwrite(view_channel=True, connect=True, speak=False, stream=False,
                           use_voice_activation=False, use_embedded_activities=False)
@@ -1858,7 +1866,7 @@ async def ensure_ticket_access(guild, t):
         await put(channel, m, discord.PermissionOverwrite(view_channel=True, send_messages=True,
                                                           read_message_history=True, attach_files=True))
         if vc:
-            await put(vc, m, discord.PermissionOverwrite(view_channel=True, connect=True, speak=True))
+            await put(vc, m, player_voice_overwrite(guild))
     for s in spec_list(t):
         m = await member_of(guild, s["discord_id"])
         if not m:
@@ -1891,6 +1899,9 @@ async def refresh_guild_cards(guild):
     for t in list(tryout_tickets().values()):
         if t.get("guild_id") == guild.id and t.get("status") == "open":
             await refresh_tryout(t)
+    for t in list(training_tickets().values()):
+        if t.get("guild_id") == guild.id:
+            await refresh_training(t)
     await refresh_leaderboards(guild, repost=True)
     return tickets, cards
 
@@ -2588,8 +2599,7 @@ async def owner_command(message, command: str) -> str:
                 os.remove(tmp)
     if c == "deauthorize":
         await message.channel.send(
-            "This deletes every channel, category, ticket, voice channel and role Rivalz created in this server, then I leave. "
-            "Leaderboard scores are kept. Press the button to confirm.", view=DeauthorizeConfirm(g.id))
+            "This switches Rivalz off in this server, then I leave. Channels and roles stay. Press the button to confirm.", view=DeauthorizeConfirm(g.id))
         return "Waiting for your confirmation. Nothing was deleted yet."
     return "Unknown command."
 
@@ -3264,6 +3274,7 @@ HELP_SECTIONS = [
      "`4` Press **End**, then press **Delete Ticket**."],
     ["> **Squad Up** is for team matches: pick the size (2v2, 3v3, 5v5 or custom) and first to how many rounds, then **Manual selection** (you choose both teams; you are Captain A and the first rival to accept becomes Captain B) or **Random matchmaking** (a lobby with a Join button; when it is full the bot splits everyone into equal teams)."],
     [f"> Live matches are announced in the **ongoing-ping** channel. Press **Join as Spectator** to watch (no limit, one match at a time)."],
+    ["> **Training** hosts open a session from the menu. Press **Join Training** in the announcement. There are no ranks or results."],
     ["> **Settings** is optional. Fake challenges or scores lead to a blacklist."],
 ]
 
@@ -3272,6 +3283,7 @@ PANEL_MODES = (
     "**Duel** `Competitive` A match with a winner and a loser.\n"
     "**Squad Up** `Team` 2v2, 3v3, 5v5 or custom. Pick the teams yourself or let the bot split a lobby fairly.\n"
     "**Tryouts** `Ranking` A host tests players and gives each one a rank.\n"
+    "**Training** `Practice` A host runs a practice session. No ranks or results.\n"
     "**Format** `First to` Pick first to 1, 3, 5 or your own number. The first player to reach it wins."
 )
 PANEL_HOW = (
@@ -3608,7 +3620,7 @@ TRYOUT_ANNOUNCE_GIF = find_asset("tryout-anncs.gif")   # Tryout Anncs banner
 _TRYOUT_DRAW_LOCK = asyncio.Lock()
 
 
-def render_tryout_info(t, host_pic):
+def render_tryout_info(t, host_pic, heading="Tryout Info", limit=TRYOUT_MAX):
     """Two cards: host on the left, details on the right."""
     from PIL import Image, ImageDraw
     height = 340
@@ -3632,10 +3644,10 @@ def render_tryout_info(t, host_pic):
     label(226, 115, host["roblox_display"], 33, (245, 245, 247), 340, "bold")
     label(226, 167, "@" + host["roblox_name"], 24, (60, 185, 245), 340)
     label(226, 212, "Discord ID: " + str(host["discord_id"]), 18, (173, 178, 190), 340)
-    label(630, 22, "Tryout Info", 31, (245, 245, 247), 500, "bold")
+    label(630, 22, heading, 31, (245, 245, 247), 500, "bold")
     details = [("Region", t.get("region", "-")), ("Duration", f"{t['minutes']} minutes"),
                ("Status", STATUS_TEXT[t["status"]]), ("Server", server_label(t["server"]) + " set"),
-               ("Players", f"{len(t['players'])} of {TRYOUT_MAX}")]
+               ("Players", f"{len(t['players'])} of {limit}")]
     for i, (key, val) in enumerate(details):
         label(630, 88 + i * 48, key, 23, (169, 175, 185), 150, "bold")
         label(810, 88 + i * 48, val, 23, (239, 240, 243), 360)
@@ -3687,11 +3699,12 @@ def tryout_view(t):
         gallery = discord.ui.MediaGallery()
         gallery.add_item(media="attachment://tryout_info.png")
         c.add_item(gallery)
-        c.add_item(discord.ui.TextDisplay(f"**Host:** {host_link}"))
+        host_text = f"**Host:** {host_link}"
     else:                       # plain text if the picture could not be drawn
-        c.add_item(discord.ui.TextDisplay(
-            f"**Host:** {host_link}\n> **Region:** `{t.get('region', '-')}`\n"
-            f"> **Duration:** `{t['minutes']} minutes`\n> **Status:** `{STATUS_TEXT[t['status']]}`"))
+        host_text = (f"**Host:** {host_link}\n> **Region:** `{t.get('region', '-')}`\n"
+                     f"> **Duration:** `{t['minutes']} minutes`\n> **Status:** `{STATUS_TEXT[t['status']]}`")
+    c.add_item(discord.ui.Section(discord.ui.TextDisplay(host_text),
+                                  accessory=TryoutButton("result", t["channel_id"])))
     c.add_item(discord.ui.Separator())
     c.add_item(discord.ui.TextDisplay(f"### Participants `{len(t['players'])}/{TRYOUT_MAX}`"
                                       + ("" if t["players"] else "\n> Waiting for players to join.")))
@@ -3733,9 +3746,9 @@ def tryout_view(t):
         acts = ("server", "prof", "end")
     elif all_ranked:
         c.add_item(discord.ui.TextDisplay("**All participant results are recorded.**"))
-        acts = ("result", "prof", "delete")
+        acts = ("prof", "delete")
     else:
-        acts = ("result", "prof")
+        acts = ("prof",)
     add_buttons(c, [TryoutButton(a, cid) for a in acts])
     view.add_item(c)
     return view
@@ -3838,7 +3851,7 @@ async def create_tryout(guild, host, server, minutes, region):
         if who:
             text_ow[who] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
                                                        read_message_history=True, attach_files=True)
-            voice_ow[who] = discord.PermissionOverwrite(view_channel=True, connect=True, speak=True)
+            voice_ow[who] = player_voice_overwrite(guild)
     channel = vc = None
     try:
         channel = await guild.create_text_channel(f"tryout-{n:03d}", category=category, overwrites=text_ow,
@@ -3878,19 +3891,7 @@ async def create_tryout(guild, host, server, minutes, region):
             t["announce_banner"] = bool(TRYOUT_ANNOUNCE_GIF)
             media = {"file": discord.File(TRYOUT_ANNOUNCE_GIF, filename="tryout-anncs.gif")} if TRYOUT_ANNOUNCE_GIF else {}
             role = guild.get_role(t["ping_role"]) if t["ping_role"] else None
-            opened = False   # a locked role cannot be pinged: unlock it just for this message
-            if role and not role.mentionable and not chan.permissions_for(guild.me).mention_everyone:
-                try:
-                    await role.edit(mentionable=True, reason="Rivalz tryout ping")
-                    opened = True
-                except discord.HTTPException as exc:
-                    print(f"Could not unlock {role.name}: {exc!r}")
-            try:
-                sent = await chan.send(view=tryout_announce_view(t), **media, allowed_mentions=discord.AllowedMentions(
-                    everyone=False, users=False, roles=[role] if role else False))
-            finally:
-                if opened:
-                    await role.edit(mentionable=False, reason="Rivalz tryout ping")
+            sent = await send_role_ping(chan, role, view=tryout_announce_view(t), **media)
             t["announce_channel"], t["announce_msg"] = chan.id, sent.id
             store.save()
             await notify_ping_preferences(chan, guild.id, "region:" + region, sent.jump_url)
@@ -3978,7 +3979,7 @@ async def add_tryout_player(interaction, cid: int):
             await channel.set_permissions(user, view_channel=True, send_messages=True,
                                           read_message_history=True, attach_files=True)
             if vc:
-                await vc.set_permissions(user, view_channel=True, connect=True, speak=True)
+                await vc.set_permissions(user, overwrite=player_voice_overwrite(interaction.guild))
         except discord.HTTPException as exc:
             print(f"Could not give tryout access: {exc!r}")
             return await notice(interaction, "Could Not Join", "> Ask staff to check my channel permissions.")
@@ -4032,8 +4033,8 @@ class TryoutResultModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
         t = tryout_tickets().get(str(self.cid))
-        if not t or not can_run_tryout(t, interaction.user):
-            return await notice(interaction, "Not Allowed", "> You cannot add results here.")
+        if not t or interaction.user.id != t["host"]["discord_id"]:
+            return await notice(interaction, "Not Allowed", "> Only the tryout host can add results.")
         uid, rank = int(self.player.values[0]), f"{self.tier.values[0]} | {self.form.values[0]} |"
         try:
             roles = await ensure_rank_roles(interaction.guild)
@@ -4056,7 +4057,7 @@ class TryoutResultModal(discord.ui.Modal):
         left = sum(1 for p in t["players"] if str(p["discord_id"]) not in t["results"])
         await interaction.followup.send(f"Saved: <@{uid}> is **{rank}**. {left} participant(s) left.",
                                         ephemeral=True, allowed_mentions=NO_PING)
-        if not left and not t.get("delete_offered"):
+        if t["status"] != "open" and not left and not t.get("delete_offered"):
             t["delete_offered"] = True
             store.save()
             await interaction.channel.send(view=build_card(
@@ -4097,8 +4098,8 @@ class TryoutButton(discord.ui.DynamicItem[discord.ui.Button],
         if not await guard(interaction, t["guild_id"]):
             return
         act, user = self.act, interaction.user
-        if act == "end" and user.id != t["host"]["discord_id"]:
-            return await notice(interaction, "Not Allowed", "> Only the tryout host can end this tryout.")
+        if act in ("end", "result") and user.id != t["host"]["discord_id"]:
+            return await notice(interaction, "Not Allowed", "> Only the tryout host can end it or add results.")
         if act == "join":
             if t["status"] != "open":
                 return await notice(interaction, "Tryout Closed", "> This tryout has ended.", accent=GREY)
@@ -4130,12 +4131,14 @@ class TryoutButton(discord.ui.DynamicItem[discord.ui.Button],
                         await chan.get_partial_message(t["announce_msg"]).edit(view=tryout_announce_view(t))
                     except discord.HTTPException:
                         pass
-            text = ("> Press **Add Result** for each participant." if t["players"]
-                    else "> Nobody joined, so there are no results to add.")
+            done = all(str(p["discord_id"]) in t["results"] for p in t["players"])
+            text = ("> Nobody joined, so there are no results to add." if not t["players"]
+                    else "> All results are recorded." if done
+                    else "> Press **Add Result** for the remaining participants.")
             return await interaction.followup.send(view=build_card(
                 "Tryout Ended", [f"> <@{t['host']['discord_id']}>", text], accent=GREY,
-                buttons=[TryoutButton("result" if t["players"] else "delete", self.cid)]))
-        if t["status"] == "open":
+                buttons=[TryoutButton("delete" if done else "result", self.cid)]))
+        if t["status"] == "open" and act != "result":
             return await notice(interaction, "Not Ready", "> End the tryout first.")
         if act == "result":
             if not t["players"]:
@@ -4166,6 +4169,576 @@ class TryoutButton(discord.ui.DynamicItem[discord.ui.Button],
                     pass
 
 
+# ============================================================ Training (works like Tryouts, but with no ranks or results)
+TRAINING_HOST_ROLE_ID = env_int("TRAINING_HOST_ROLE_ID", TRYOUT_HOST_ROLE_ID)   # tryout hosts can host trainings
+TRAINING_CHANNEL_ID = env_int("TRAINING_ANNOUNCE_CHANNEL_ID", 0)   # 0 = use / create #training-anncs
+TRAINING_LOG_CHANNEL_ID = env_int("TRAINING_LOG_CHANNEL_ID", 0)    # 0 = use / create #training-logs
+TRAINING_MAX = TRYOUT_MAX
+TRAINING_GIF = find_asset("training.gif")   # ticket + announcement banner (put training.gif next to main.py)
+_TRAINING_LOCK = asyncio.Lock()
+_TRAINING_DRAW_LOCK = asyncio.Lock()
+_TRAINING_CHANNEL_LOCK = asyncio.Lock()
+
+
+def training_tickets() -> dict:
+    return store.d.setdefault("training_tickets", {})
+
+
+def training_archive() -> dict:
+    return store.d.setdefault("training_archive", {})
+
+
+def is_training_host(user) -> bool:
+    return is_owner(user) or any(r.id == TRAINING_HOST_ROLE_ID for r in getattr(user, "roles", []))
+
+
+def can_run_training(t, user) -> bool:
+    return user.id == t["host"]["discord_id"] or is_staff(user)
+
+
+def training_ping_role(guild, region):
+    return discord.utils.find(lambda r: r.name.lower() == f"{region} Training Ping".lower(), guild.roles)
+
+
+async def training_channel(guild, key: str):
+    """key is "training_anncs" or "training_log". Creates the channel if the server does not have it yet."""
+    async with _TRAINING_CHANNEL_LOCK:
+        fixed = TRAINING_CHANNEL_ID if key == "training_anncs" else TRAINING_LOG_CHANNEL_ID
+        name = "training-anncs" if key == "training_anncs" else "training-logs"
+        chs = gcfg(guild.id)["ch"]
+        for cid in (fixed, chs.get(key)):
+            chan = guild.get_channel(cid) if cid else None
+            if isinstance(chan, discord.TextChannel):
+                chs[key] = chan.id
+                return chan
+        chan = discord.utils.find(lambda c: c.name.casefold() == name, guild.text_channels)
+        if chan is None:
+            overwrites = {
+                guild.default_role: discord.PermissionOverwrite(
+                    view_channel=key == "training_anncs", send_messages=False),
+                guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True,
+                                                      attach_files=True, read_message_history=True)}
+            staff = guild.get_role(STAFF_ROLE_ID) if STAFF_ROLE_ID else None
+            if staff and key == "training_log":
+                overwrites[staff] = discord.PermissionOverwrite(view_channel=True, read_message_history=True)
+            main_id = gcfg(guild.id)["cat"].get("main")
+            try:
+                chan = await guild.create_text_channel(
+                    name, category=guild.get_channel(main_id) if main_id else None,
+                    overwrites=overwrites, reason="Rivalz training setup")
+            except discord.HTTPException as exc:
+                print(f"Could not create #{name}: {exc!r}")
+                return None
+        chs[key] = chan.id
+        store.save()
+        return chan
+
+
+async def training_log(t, event, by_id=None, archive_key=None):
+    try:
+        guild = bot.get_guild(t["guild_id"])
+        chan = await training_channel(guild, "training_log") if guild else None
+        if not chan:
+            return
+
+        def box(p):
+            name = f"{p['roblox_name']} (Display: {p.get('roblox_display') or p['roblox_name']})"
+            return f"`{name.replace('`', '')}`"
+
+        people = "\n".join(f"> {box(p)} <@{p['discord_id']}>" for p in t["players"]) or "> No participants"
+        times = [f"**Created:** <t:{t['created']}:F>"]
+        if t.get("ended_at"):
+            times.append(f"**Closed:** <t:{t['ended_at']}:F>")
+            times.append(f"**Duration:** `{fmt_duration(t['ended_at'] - (t.get('started') or t['created']))}`")
+        deleted = event.startswith("Deleted")
+        if deleted:
+            times.append(f"**Deleted:** <t:{int(time.time())}:F>")
+        sections = [f"**Host:** <@{t['host']['discord_id']}>\n**Host Roblox:** {box(t['host'])}\n"
+                    f"**Region:** {t['region']}\n**Participants:** {len(t['players'])}/{TRAINING_MAX}",
+                    "\n".join(times)]
+        if by_id:
+            sections.append(f"**{event} by:** <@{by_id}>")
+        sections.append(people)
+        buttons = []
+        if not deleted:
+            buttons.append(discord.ui.Button(
+                label="Open Ticket", url=f"https://discord.com/channels/{t['guild_id']}/{t['channel_id']}"))
+        elif archive_key:
+            buttons.append(TrainingReopenButton(archive_key))
+        await send_to(chan.id, build_card(f"Training #{t['number']:03d} {event}", sections,
+                                          accent=GREY, buttons=buttons or None))
+    except Exception as exc:
+        print(f"Training log failed: {exc!r}")
+
+
+async def training_info_file(t):
+    try:
+        url, pic = t["host"].get("avatar"), None
+        if url:
+            pic = _DUEL_AVATAR_CACHE.get(url)
+            if not pic:
+                try:
+                    pic = await asyncio.wait_for(download_bytes(url, 5_000_000), timeout=4)
+                except asyncio.TimeoutError:
+                    pic = None
+        data = await asyncio.to_thread(render_tryout_info, t, pic, "Training Info", TRAINING_MAX)
+        return discord.File(io.BytesIO(data), filename="training_info.png")
+    except Exception as exc:
+        print(f"Could not render the training panel: {exc!r}")
+        return None
+
+
+def training_view(t):
+    host, is_open = t["host"], t["status"] == "open"
+    view = discord.ui.LayoutView(timeout=None)
+    c = discord.ui.Container(accent_colour=TRYOUT_COLOUR if is_open else GREY)
+    title = discord.ui.TextDisplay(f"## Training Ticket #{t['number']:03d}")
+    if is_open:
+        c.add_item(discord.ui.Section(title, accessory=TicketEditButton("training", t["channel_id"])))
+    else:
+        c.add_item(title)
+    if t.get("banner"):
+        gallery = discord.ui.MediaGallery()
+        gallery.add_item(media="attachment://training-ticket.gif")
+        c.add_item(gallery)
+    host_text = f"**Host:** [{md(host['roblox_name'])}]({profile_url(host)}) | <@{host['discord_id']}>"
+    if t.get("panel"):
+        gallery = discord.ui.MediaGallery()
+        gallery.add_item(media="attachment://training_info.png")
+        c.add_item(gallery)
+    else:
+        host_text += (f"\n> **Region:** `{t.get('region', '-')}`\n> **Duration:** `{t['minutes']} minutes`\n"
+                      f"> **Status:** `{STATUS_TEXT[t['status']]}`")
+    c.add_item(discord.ui.TextDisplay(host_text))
+    c.add_item(discord.ui.Separator())
+    c.add_item(discord.ui.TextDisplay(f"### Participants `{len(t['players'])}/{TRAINING_MAX}`"
+                                      + ("" if t["players"] else "\n> Waiting for players to join.")))
+    for p in t["players"][:6]:
+        body = discord.ui.TextDisplay(
+            f"**[{md(p['roblox_display'])}]({profile_url(p)})**\n"
+            f"[@{md(p['roblox_name'])}]({profile_url(p)}) | <@{p['discord_id']}>")
+        if p.get("avatar"):
+            c.add_item(discord.ui.Section(body, accessory=discord.ui.Thumbnail(p["avatar"])))
+        else:
+            c.add_item(body)
+    rest = [f"> [{md(p['roblox_display'])}]({profile_url(p)}) · [@{md(p['roblox_name'])}]({profile_url(p)}) "
+            f"| <@{p['discord_id']}>" for p in t["players"][6:]]
+    if rest:
+        c.add_item(discord.ui.TextDisplay("\n".join(rest)))
+    if is_open:
+        started = t.get("started") or t["created"]
+        timeline = (f"**Live Timer:** <t:{started}:R>  |  "
+                    f"**Scheduled End:** <t:{started + t['minutes'] * 60}:t>")
+    else:
+        timeline = f"**Duration:** `{fmt_duration(t['ended_at'] - (t.get('started') or t['created']))}`"
+    c.add_item(discord.ui.Separator())
+    if t.get("vc_id"):
+        timeline += f"\n**Voice:** <#{t['vc_id']}>"
+        c.add_item(discord.ui.Section(discord.ui.TextDisplay(timeline), accessory=discord.ui.Button(
+            label="Join VC", url=f"https://discord.com/channels/{t['guild_id']}/{t['vc_id']}")))
+    else:
+        c.add_item(discord.ui.TextDisplay(timeline))
+    acts = ("server", "prof", "end") if is_open else ("prof", "delete")
+    add_buttons(c, [TrainingButton(a, t["channel_id"]) for a in acts])
+    view.add_item(c)
+    return view
+
+
+def training_announce_view(t):
+    is_open = t["status"] == "open" and not t.get("deleted")
+    view = discord.ui.LayoutView(timeout=None)
+    if is_open and t.get("ping_role"):
+        view.add_item(discord.ui.TextDisplay(f"<@&{t['ping_role']}>"))
+    c = discord.ui.Container(accent_colour=TRYOUT_COLOUR if is_open else GREY)
+    c.add_item(discord.ui.TextDisplay(f"## {t.get('region', '')} Training #{t['number']:03d} "
+                                      + ("Is Open" if is_open else "Closed")))
+    if t.get("announce_banner"):
+        gallery = discord.ui.MediaGallery()
+        gallery.add_item(media="attachment://training-anncs.gif")
+        c.add_item(gallery)
+    c.add_item(discord.ui.Separator())
+    info = f"> **Host:** <@{t['host']['discord_id']}>\n"
+    if not t.get("deleted"):
+        info += f"> **Region:** `{t.get('region', '-')}`\n"
+    info += f"> **Duration:** `{t['minutes']} minutes`"
+    if not t.get("deleted"):
+        info += f"\n> **Started:** <t:{t.get('started') or t['created']}:R>"
+    c.add_item(discord.ui.TextDisplay(info))
+    players = t["players"]
+    slots = max(0, TRAINING_MAX - len(players))
+    listing = "\n".join(f"> [{md(p['roblox_name'])}]({profile_url(p)}) · <@{p['discord_id']}>"
+                        for p in players) or ("> No participants." if t.get("deleted")
+                                              else "> Waiting for players to join.")
+    if t.get("deleted"):
+        c.add_item(discord.ui.TextDisplay(f"### Participants\n{listing}"))
+    else:
+        c.add_item(discord.ui.TextDisplay(
+            f"### Participants `{len(players)}/{TRAINING_MAX}`\n{listing}\n**Slots left:** `{slots}`"))
+    if is_open:
+        buttons = [MatchSpectateButton(t["guild_id"], "training", t["number"])]
+        if slots:
+            buttons.insert(0, TrainingButton("join", t["channel_id"]))
+        else:
+            c.add_item(discord.ui.TextDisplay("-# This training is full."))
+        add_buttons(c, buttons)
+    view.add_item(c)
+    return view
+
+
+async def refresh_training_announce(t):
+    if not t.get("announce_channel") or not t.get("announce_msg"):
+        return
+    try:
+        channel = await get_channel_safe(t["announce_channel"])
+        if not channel:
+            return
+        message = await channel.fetch_message(t["announce_msg"])
+        attachments = list(message.attachments)
+        if TRAINING_GIF and not any(a.filename == "training-anncs.gif" for a in attachments):
+            attachments.append(discord.File(TRAINING_GIF, filename="training-anncs.gif"))
+        t["announce_banner"] = bool(TRAINING_GIF)
+        await message.edit(view=training_announce_view(t), attachments=attachments, allowed_mentions=NO_PING)
+    except discord.HTTPException as exc:
+        print(f"Could not refresh training announcement: {exc!r}")
+
+
+async def refresh_training(t):
+    try:
+        async with _TRAINING_DRAW_LOCK:
+            channel = bot.get_channel(t["channel_id"]) or await bot.fetch_channel(t["channel_id"])
+            message = await channel.fetch_message(t["message_id"])
+            panel = await training_info_file(t)
+            t["panel"] = panel is not None
+            kept = [f for f in message.attachments if f.filename != "training_info.png"]
+            if TRAINING_GIF and not any(f.filename == "training-ticket.gif" for f in kept):
+                kept.append(discord.File(TRAINING_GIF, filename="training-ticket.gif"))
+            t["banner"] = bool(TRAINING_GIF)
+            await message.edit(view=training_view(t), attachments=kept + ([panel] if panel else []),
+                               allowed_mentions=NO_PING)
+            await refresh_training_announce(t)
+    except discord.HTTPException as exc:
+        print(f"Could not refresh the training ticket: {exc!r}")
+
+
+async def open_training_channels(guild, t):
+    """Creates the text + voice channel for a new or re-opened training and posts the ticket card."""
+    n = t["number"]
+    cat_id = gcfg(guild.id)["cat"].get("tickets")
+    category = guild.get_channel(cat_id) if cat_id else None
+    staff = guild.get_role(STAFF_ROLE_ID) if STAFF_ROLE_ID else None
+    hidden = discord.PermissionOverwrite(view_channel=False)
+    text_ow = {guild.default_role: hidden,
+               guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True,
+                                                     embed_links=True, read_message_history=True, attach_files=True)}
+    voice_ow = {guild.default_role: hidden,
+                guild.me: discord.PermissionOverwrite(view_channel=True, connect=True, speak=True, manage_channels=True)}
+    people = [staff]
+    for p in [t["host"], *t["players"]]:
+        try:
+            people.append(guild.get_member(p["discord_id"]) or await guild.fetch_member(p["discord_id"]))
+        except discord.NotFound:
+            pass   # they left the server
+    for who in people:
+        if who:
+            text_ow[who] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                                       read_message_history=True, attach_files=True)
+            voice_ow[who] = player_voice_overwrite(guild)
+    channel = vc = None
+    try:
+        channel = await guild.create_text_channel(f"training-{n:03d}", category=category, overwrites=text_ow,
+                                                  reason="Rivalz training ticket")
+        try:
+            vc = await guild.create_voice_channel(f"Training {n:03d}", category=category, overwrites=voice_ow,
+                                                  reason="Rivalz training voice channel")
+        except discord.HTTPException as exc:
+            print(f"Could not create the training voice channel: {exc!r}")
+        t["channel_id"], t["vc_id"] = channel.id, vc.id if vc else None
+        t["banner"] = bool(TRAINING_GIF)
+        panel = await training_info_file(t)
+        t["panel"] = panel is not None
+        files = [discord.File(TRAINING_GIF, filename="training-ticket.gif")] if t["banner"] else []
+        files += [panel] if panel else []
+        msg = await channel.send(view=training_view(t), files=files, allowed_mentions=discord.AllowedMentions(
+            everyone=False, roles=False, users=True))
+    except Exception:
+        for made in (channel, vc):
+            if made:
+                try:
+                    await made.delete(reason="Rivalz training failed")
+                except discord.HTTPException:
+                    pass
+        raise
+    t["message_id"] = msg.id
+    training_tickets()[str(channel.id)] = t
+    store.save()
+    return channel
+
+
+async def create_training(guild, host, server, minutes, region):
+    n = next_guild_ticket_number(guild.id, "training")
+    if not training_ping_role(guild, region):
+        try:
+            await guild.create_role(name=f"{region} Training Ping", reason="Rivalz regional ping")
+        except discord.HTTPException as exc:
+            print(f"Could not create the {region} training ping role: {exc!r}")
+    t = {"mode": "training", "number": n, "guild_id": guild.id, "channel_id": None, "vc_id": None,
+         "host": host, "server": server, "minutes": minutes, "region": region,
+         "ping_role": getattr(training_ping_role(guild, region), "id", None), "created": int(time.time()),
+         "ended_at": None, "status": "open", "players": [], "message_id": None,
+         "announce_channel": None, "announce_msg": None}
+    channel = await open_training_channels(guild, t)
+    chan = await training_channel(guild, "training_anncs")
+    if chan:
+        try:
+            t["announce_banner"] = bool(TRAINING_GIF)
+            media = {"file": discord.File(TRAINING_GIF, filename="training-anncs.gif")} if TRAINING_GIF else {}
+            role = guild.get_role(t["ping_role"]) if t["ping_role"] else None
+            sent = await send_role_ping(chan, role, view=training_announce_view(t), **media)
+            t["announce_channel"], t["announce_msg"] = chan.id, sent.id
+            store.save()
+            await notify_ping_preferences(chan, guild.id, "trregion:" + region, sent.jump_url)
+        except discord.HTTPException as exc:
+            print(f"Could not announce the training: {exc!r}")
+    await training_log(t, "Opened")
+    return channel, t
+
+
+def archive_training(t) -> str:
+    """Moves a ticket out of the live list and returns the key its Re-Open button uses."""
+    training_tickets().pop(str(t["channel_id"]), None)
+    archive = training_archive()
+    key = os.urandom(4).hex()
+    archive[key] = dict(t, status="ended", ended_at=t.get("ended_at") or int(time.time()))
+    while len(archive) > 300:
+        archive.pop(next(iter(archive)))
+    store.save()
+    return key
+
+
+class TrainingSetupModal(discord.ui.Modal):
+    def __init__(self, prof: dict):
+        super().__init__(title="Training Setup", timeout=600)
+        self.username = discord.ui.TextInput(default=prof.get("roblox_name") or None, min_length=3, max_length=20)
+        self.server = discord.ui.TextInput(placeholder="Roblox server link", min_length=10, max_length=400)
+        self.duration = discord.ui.TextInput(default="30", min_length=1, max_length=4)
+        self.region = discord.ui.Select(placeholder="Choose a region", options=[
+            discord.SelectOption(label=f"{r} Training Ping", value=r) for r in TRYOUT_REGIONS])
+        self.add_item(discord.ui.Label(text="Roblox Username", component=self.username))
+        self.add_item(discord.ui.Label(text="Region", component=self.region))
+        self.add_item(discord.ui.Label(text="Server Link", component=self.server))
+        self.add_item(discord.ui.Label(text="Duration (minutes)", component=self.duration))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        if not is_training_host(interaction.user):
+            return await notice(interaction, "Not Allowed", f"> Only <@&{TRAINING_HOST_ROLE_ID}> can host trainings.")
+        raw = self.duration.value.strip()
+        if not raw.isdecimal() or not 1 <= int(raw) <= 1440:
+            return await notice(interaction, "Invalid Duration", "> Enter 1 to 1440 minutes.")
+        server = parse_server_link(self.server.value)
+        if not server:
+            return await notice(interaction, "Invalid Server Link", SERVER_HELP)
+        rb = await bot.roblox.user_by_name(self.username.value.strip())
+        if not rb:
+            return await notice(interaction, "Not Found", "> That Roblox username was not found.")
+        squad_save_profile(interaction.user.id, rb)
+        try:
+            host = await tryout_player(interaction.user.id, roblox_of(interaction.user.id))
+            channel, t = await create_training(interaction.guild, host, server, int(raw), self.region.values[0])
+        except Exception as exc:
+            print(f"Training creation failed: {exc!r}")
+            return await notice(interaction, "Ticket Failed", "> Check my Manage Channels and Manage Roles permissions.")
+        lines = [f"> Your ticket is ready: {channel.mention}"]
+        if not t["announce_msg"]:
+            lines.append("> I could not post in the training announcements channel. Check my permissions.")
+        if not t["ping_role"]:
+            lines.append(f"> No role named `{t['region']} Training Ping` was found, so nobody was pinged.")
+        await interaction.followup.send(view=build_card("Training Opened", [lines], accent=GREEN), ephemeral=True)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        await safe_reply(interaction, "Something went wrong. Please try again.")
+        print(f"TrainingSetupModal error: {error!r}")
+
+
+async def open_training_setup(interaction):
+    if not is_training_host(interaction.user):
+        return await notice(interaction, "Not Allowed", f"> Only <@&{TRAINING_HOST_ROLE_ID}> can host trainings.")
+    await interaction.response.send_modal(TrainingSetupModal(store.d["profiles"].get(str(interaction.user.id), {})))
+
+
+async def add_training_player(interaction, cid: int):
+    """interaction must already be deferred (ephemeral)."""
+    async with _TRAINING_LOCK:
+        t = training_tickets().get(str(cid))
+        if not t or t["status"] != "open":
+            return await notice(interaction, "Training Closed", "> This training is no longer open.", accent=GREY)
+        user = interaction.user
+        if user.id == t["host"]["discord_id"]:
+            return await notice(interaction, "Host", "> You are hosting this training.", accent=GREY)
+        joined = any(p["discord_id"] == user.id for p in t["players"])
+        if not joined and len(t["players"]) >= TRAINING_MAX:
+            return await notice(interaction, "Training Full", "> There are no slots left.", accent=GREY)
+        channel = interaction.guild.get_channel(cid)
+        vc = interaction.guild.get_channel(t["vc_id"]) if t.get("vc_id") else None
+        if not channel:
+            return await notice(interaction, "Training Closed", "> The ticket no longer exists.", accent=GREY)
+        try:
+            await channel.set_permissions(user, view_channel=True, send_messages=True,
+                                          read_message_history=True, attach_files=True)
+            if vc:
+                await vc.set_permissions(user, overwrite=player_voice_overwrite(interaction.guild))
+        except discord.HTTPException as exc:
+            print(f"Could not give training access: {exc!r}")
+            return await notice(interaction, "Could Not Join", "> Ask staff to check my channel permissions.")
+        player = await tryout_player(user.id, roblox_of(user.id))
+        if joined:       # joining again updates the username
+            i = next(i for i, p in enumerate(t["players"]) if p["discord_id"] == user.id)
+            t["players"][i] = player
+        else:
+            t["players"].append(player)
+        store.save()
+    await refresh_training(t)
+    await interaction.followup.send(view=build_card(
+        "Training Joined", [f"> The ticket is open to you: {channel.mention}"], accent=GREEN), ephemeral=True)
+
+
+class TrainingNameModal(discord.ui.Modal):
+    def __init__(self, cid: int, saved: str = None):
+        super().__init__(title="Join Training", timeout=600)
+        self.cid = cid
+        self.username = discord.ui.TextInput(default=saved, min_length=3, max_length=20)
+        self.add_item(discord.ui.Label(text="Roblox Username", component=self.username))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        rb = await bot.roblox.user_by_name(self.username.value.strip())
+        if not rb:
+            return await notice(interaction, "Not Found", "> That Roblox username was not found.")
+        squad_save_profile(interaction.user.id, rb)
+        await add_training_player(interaction, self.cid)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        await safe_reply(interaction, "Something went wrong. Please try again.")
+        print(f"TrainingNameModal error: {error!r}")
+
+
+class TrainingButton(discord.ui.DynamicItem[discord.ui.Button],
+                     template=r"rv:trn:(?P<act>join|server|prof|end|delete):(?P<cid>\d+)"):
+    LOOK = {"join": ("Join Training", discord.ButtonStyle.success),
+            "server": ("Join", discord.ButtonStyle.success),
+            "prof": ("Open Profile", discord.ButtonStyle.secondary),
+            "end": ("End", discord.ButtonStyle.danger),
+            "delete": ("Delete Ticket", discord.ButtonStyle.danger)}
+
+    def __init__(self, act: str, cid: int):
+        label, style = self.LOOK[act]
+        super().__init__(discord.ui.Button(label=label, style=style, custom_id=f"rv:trn:{act}:{cid}"))
+        self.act, self.cid = act, int(cid)
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match, /):
+        return cls(match["act"], int(match["cid"]))
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        await safe_reply(interaction, "Something went wrong. Please try again.")
+        print(f"TrainingButton({self.act}) error: {error!r}")
+
+    async def callback(self, interaction: discord.Interaction):
+        t = training_tickets().get(str(self.cid))
+        if not t:
+            return await notice(interaction, "Training Closed", "> This training no longer exists.", accent=GREY)
+        if not await guard(interaction, t["guild_id"]):
+            return
+        act, user = self.act, interaction.user
+        if act == "join":
+            if t["status"] != "open":
+                return await notice(interaction, "Training Closed", "> This training has ended.", accent=GREY)
+            saved = (roblox_of(user.id) or {}).get("roblox_name")
+            return await interaction.response.send_modal(TrainingNameModal(self.cid, saved))
+        if act == "server":
+            return await interaction.response.send_message(view=build_card(
+                "Join Training Server", ["> Tap **Open Roblox** to join."], accent=GREEN, timeout=600,
+                buttons=[discord.ui.Button(label="Open Roblox", url=server_url(t["server"]))]), ephemeral=True)
+        if act == "prof":
+            return await interaction.response.send_message(view=build_card(
+                "Open Profile", ["> Choose whose Roblox profile you want to open."],
+                buttons=profile_buttons([t["host"]] + t["players"]), timeout=600), ephemeral=True)
+        if act == "end":
+            if user.id != t["host"]["discord_id"]:
+                return await notice(interaction, "Not Allowed", "> Only the training host can end it.")
+            if t["status"] != "open":
+                return await notice(interaction, "Already Ended", "> This training has already ended.")
+            t["status"], t["ended_at"] = "ended", int(time.time())
+            store.save()
+            await interaction.response.defer()
+            await refresh_training(t)
+            await training_log(t, "Closed", by_id=user.id)
+            return await interaction.followup.send(view=build_card(
+                "Training Ended", [f"> <@{t['host']['discord_id']}>", "> Do you want to delete this ticket?"],
+                accent=GREY, buttons=[TrainingButton("delete", self.cid)]))
+        if not can_run_training(t, user):
+            return await notice(interaction, "Not Allowed", "> Only the training host or staff can do that.")
+        if t["status"] == "open":
+            return await notice(interaction, "Not Ready", "> End the training first.")
+        key = archive_training(t)   # done before any waiting, so a double click cannot delete twice
+        await interaction.response.send_message("Deleting this training in 5 seconds.")
+        await refresh_training_announce(dict(t, deleted=True))
+        await training_log(t, "Deleted", by_id=user.id, archive_key=key)
+        await asyncio.sleep(5)
+        for chan_id in (t.get("vc_id"), self.cid):
+            chan = interaction.guild.get_channel(chan_id) if chan_id else None
+            if chan:
+                try:
+                    await chan.delete(reason="Rivalz training deleted")
+                except discord.HTTPException:
+                    pass
+
+
+class TrainingReopenButton(discord.ui.DynamicItem[discord.ui.Button],
+                           template=r"rv:trnreopen:(?P<key>[0-9a-f]{8})"):
+    def __init__(self, key):
+        super().__init__(discord.ui.Button(label="Re-Open Ticket", style=discord.ButtonStyle.primary,
+                                           custom_id=f"rv:trnreopen:{key}"))
+        self.key = key
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match, /):
+        return cls(match["key"])
+
+    async def callback(self, interaction):
+        a = training_archive().get(self.key)
+        if not a or not interaction.guild or a["guild_id"] != interaction.guild.id:
+            return await notice(interaction, "Not Available", "> This training can no longer be re-opened.")
+        if not await guard(interaction, a["guild_id"]):
+            return
+        if not can_run_training(a, interaction.user):
+            return await notice(interaction, "Not Allowed", "> Only the training host or staff can re-open it.")
+        if a.get("reopened"):
+            return await notice(interaction, "Already Re-Opened", "> This ticket has already been re-opened.")
+        a["reopened"] = True
+        store.save()
+        await interaction.response.defer(ephemeral=True)
+        t = {k: v for k, v in a.items() if k != "reopened"}
+        t.update(status="open", ended_at=None, started=int(time.time()), players=list(a["players"]))
+        try:
+            channel = await open_training_channels(interaction.guild, t)
+        except Exception as exc:
+            a["reopened"] = False
+            store.save()
+            print(f"Could not re-open training: {exc!r}")
+            return await notice(interaction, "Re-Open Failed", "> Check my Manage Channels permission.")
+        await refresh_training_announce(t)   # the old announcement shows Open again (no second ping)
+        await training_log(t, "Re-Opened", by_id=interaction.user.id)
+        try:
+            await interaction.message.edit(view=build_card(
+                f"Training #{t['number']:03d} Deleted", [f"**Re-opened by:** <@{interaction.user.id}>"],
+                accent=GREY, buttons=[discord.ui.Button(label="Open Ticket", url=channel.jump_url)]),
+                allowed_mentions=NO_PING)
+        except discord.HTTPException:
+            pass
+        await interaction.followup.send(f"Ticket re-opened: {channel.mention}", ephemeral=True)
+
+
 class ModeSelect(discord.ui.Select):
     def __init__(self):
         super().__init__(
@@ -4175,6 +4748,7 @@ class ModeSelect(discord.ui.Select):
                 discord.SelectOption(label="Duel", value="duel", description="Competitive match against a rival you pick."),
                 discord.SelectOption(label="Squad Up", value="squad", description="Team match: 2v2, 3v3, 5v5 or custom."),
                 discord.SelectOption(label="Tryouts", value="tryout", description="Tryout hosts only."),
+                discord.SelectOption(label="Training", value="training", description="Training hosts only."),
             ],
         )
 
@@ -4184,6 +4758,8 @@ class ModeSelect(discord.ui.Select):
         mode = self.values[0]
         if mode == "tryout":
             await open_tryout_setup(interaction)
+        elif mode == "training":
+            await open_training_setup(interaction)
         elif mode == "squad":
             await interaction.response.defer(ephemeral=True)      # the card image takes a moment to draw
             state = await squad_new_state(interaction.user)
@@ -4228,7 +4804,7 @@ class PanelView(discord.ui.LayoutView):
 # Join button and a live list ("3 of 6 joined"). When the lobby is full the teams are announced and a squad ticket
 # (text channel + voice channel) opens. Squad matches are tracked in their own tables and never touch the Duel board.
 SQUAD_COLOUR = 0x9B59B6
-SQUAD_MIN, SQUAD_MAX = 2, 5          # players per team (custom size)
+SQUAD_MIN, SQUAD_MAX = 2, 7          # players per team (custom size)
 SQUAD_TEAMS = ("Team A", "Team B")
 SQUAD_PICK = {"manual": "Manual selection", "random": "Random matchmaking"}
 # Squad lobby cards are posted here (in the server that owns this channel). Other servers use the channel Squad Up was started in.
@@ -4241,6 +4817,27 @@ def squad_lock():
     if _SQUAD_LOCK is None:
         _SQUAD_LOCK = asyncio.Lock()
     return _SQUAD_LOCK
+
+
+def squad_ping_role(guild, region):
+    return discord.utils.find(lambda r: r.name.lower() == f"{region} Squad Ping".lower(), guild.roles)
+
+
+async def send_role_ping(chan, role, users=False, **kwargs):
+    """Sends a message that pings one role, unlocking a locked role just for that message."""
+    opened = False
+    if role and not role.mentionable and not chan.permissions_for(chan.guild.me).mention_everyone:
+        try:
+            await role.edit(mentionable=True, reason="Rivalz region ping")
+            opened = True
+        except discord.HTTPException as exc:
+            print(f"Could not unlock {role.name}: {exc!r}")
+    try:
+        return await chan.send(**kwargs, allowed_mentions=discord.AllowedMentions(
+            everyone=False, users=users, roles=[role] if role else False))
+    finally:
+        if opened:
+            await role.edit(mentionable=False, reason="Rivalz region ping")
 
 
 def squad_lobbies() -> dict:
@@ -4296,12 +4893,15 @@ def lobby_view(L, top_text=None):
     view = discord.ui.LayoutView(timeout=None)
     if top_text:
         view.add_item(discord.ui.TextDisplay(top_text))
+    if status == "open" and L.get("ping_role"):
+        view.add_item(discord.ui.TextDisplay(f"<@&{L['ping_role']}>"))
     colour = {"open": SQUAD_COLOUR, "starting": SQUAD_COLOUR, "started": GREEN}.get(status, GREY)
     c = discord.ui.Container(accent_colour=colour)
     c.add_item(discord.ui.TextDisplay(f"## Squad Up | {squad_format(size)}"))
     c.add_item(discord.ui.Separator())
     info = (f"> **Format:** `{squad_format(size)}` ({size} players per team)\n"
             f"> **Teams:** `{SQUAD_PICK[L['pick']]}`\n"
+            f"> **Region:** `{L.get('region') or '-'}`\n"
             f"> **Host:** <@{L['host']}>\n"
             f"> **Rounds:** `{rounds_text(L['rounds'])}`\n"
             f"> **Server:** `{server_label(L.get('server'))} set`")
@@ -4736,9 +5336,9 @@ async def create_squad_ticket(guild: discord.Guild, L, teams, captains=None, num
             guild.me: discord.PermissionOverwrite(view_channel=True, connect=True, speak=True, manage_channels=True),
         }
         for mem in members:
-            voice_ow[mem] = discord.PermissionOverwrite(view_channel=True, connect=True, speak=True)
+            voice_ow[mem] = player_voice_overwrite(guild)
         if staff_role:
-            voice_ow[staff_role] = discord.PermissionOverwrite(view_channel=True, connect=True, speak=True)
+            voice_ow[staff_role] = player_voice_overwrite(guild)
         vc = await guild.create_voice_channel(vc_name, category=category, overwrites=voice_ow, reason="Rivalz squad voice channel")
     except discord.HTTPException as exc:
         print(f"Could not create the squad voice channel (give the bot Connect and Speak): {exc!r}")
@@ -4947,109 +5547,96 @@ def squad_cover(data, w, h, tint, initial="?"):
     return base
 
 
+def _glass_text(img, xy, value, size, width, anchor="mm", tint=(190, 225, 255)):
+    """Premium gradient lettering: solid white at the top, fading into a see-through tint."""
+    from PIL import Image, ImageDraw
+    font, value = _fit_text(ImageDraw.Draw(img), str(value), "bold", size, width, min_size=12)
+    mask = Image.new("L", img.size, 0)
+    ImageDraw.Draw(mask).text(xy, value, font=font, fill=255, anchor=anchor)
+    box = mask.getbbox()
+    if not box:
+        return
+    shadow = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).text((xy[0] + 2, xy[1] + 3), value, font=font, fill=(0, 0, 0, 170), anchor=anchor)
+    img.alpha_composite(shadow)
+    w, h = box[2] - box[0], box[3] - box[1]
+    fade = Image.linear_gradient("L").resize((w, h))
+    fill = Image.composite(Image.new("RGBA", (w, h), tint + (190,)), Image.new("RGBA", (w, h), (255, 255, 255, 255)), fade)
+    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    layer.paste(fill, box[:2], mask.crop(box))
+    img.alpha_composite(layer)
+
+
 def render_squad_banner(left: dict, right: dict) -> bytes:
-    """Team vs team screen, up to 5 players a side. Each row: Discord picture + Roblox avatar."""
+    """Neon team vs team picture, up to 3 players a side, each with a Discord picture and Roblox avatar."""
     from PIL import Image, ImageDraw, ImageFilter
-    W, H, TOP, GAP = 1600, 900, 140, 12
-    n = max(len(left["players"]), len(right["players"]), 1)
-    row = (H - TOP - 16 - GAP * (n - 1)) // n
-    colours = {"A": ((4, 40, 140), (40, 175, 255)), "B": ((120, 4, 12), (255, 140, 10))}
-    split = [(836, 0), (792, .13), (842, .19), (772, .31), (834, .38), (764, .52), (812, .57),
-             (748, .70), (826, .73), (766, .86), (820, .88), (778, 1)]
-    edge = [(x, int(y * H)) for x, y in split]
+    W, H = 1280, 720
+    CYAN, RED = (0, 235, 245), (255, 25, 40)
+    rng = random.Random(3)
+    img = Image.new("RGBA", (W, H), (6, 8, 18, 255))
+    for blur, thick, count in ((45, 70, 22), (7, 16, 45), (1, 3, 70)):
+        layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        d = ImageDraw.Draw(layer)
+        for i in range(count):
+            x, y = abs(rng.gauss(0, 230)), H - abs(rng.gauss(0, 190))
+            if i % 2:
+                x, y = W - x, H - y
+            n = rng.randint(90, 330)
+            d.line((x - n, y + n, x + n, y - n), fill=(RED if i % 2 else CYAN) + (rng.randint(110, 230),),
+                   width=rng.randint(thick // 2 + 1, thick))
+        img.alpha_composite(layer.filter(ImageFilter.GaussianBlur(blur)))
 
-    def backdrop(letter):
-        dark, light = colours[letter]
-        glow = Image.new("L", (W, H), 0)
-        ImageDraw.Draw(glow).ellipse((450, 150, 1150, 750), fill=240)
-        glow = glow.filter(ImageFilter.GaussianBlur(130))
-        base = Image.composite(Image.new("RGB", (W, H), light), Image.new("RGB", (W, H), dark), glow)
-        rays = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        rd = ImageDraw.Draw(rays)
-        for x in range(-H, W, 90):
-            rd.polygon([(x, H), (x + 30, H), (x + H + 30, 0), (x + H, 0)], fill=(255, 255, 255, 14))
-        grain = Image.effect_noise((W // 3, H // 3), 60).resize((W, H)).convert("RGB")
-        base = Image.blend(base, grain, 0.06).convert("RGBA")
-        base.alpha_composite(rays)
-        return base
-
-    img = backdrop(right["letter"])
-    mask = Image.new("L", (W, H), 0)
-    ImageDraw.Draw(mask).polygon([(0, 0)] + edge + [(0, H)], fill=255)
-    img.paste(backdrop(left["letter"]), (0, 0), mask)
-    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    ImageDraw.Draw(glow).line(edge, fill=(255, 255, 255, 190), width=46, joint="curve")
-    img.alpha_composite(glow.filter(ImageFilter.GaussianBlur(18)))
-    d = ImageDraw.Draw(img)
-    d.line(edge, fill=(255, 255, 255, 255), width=18, joint="curve")
-
-    RW, TIP = 720, 34                                   # row width and the pointed inner end
     for side, team in enumerate((left, right)):
-        light = colours[team["letter"]][1]
-        won = team["title"] == "WINNERS"
-        rim = (255, 205, 50) if won else light
-        x0 = W - 16 - RW if side else 16
+        glow = RED if side else CYAN
+        base = (100, 10, 22) if side else (6, 70, 90)
+        players = team["players"][:3]
+        tilts = (5, -6, 4) if not side else (-5, 6, -4)
+        xs = (20, 55, 20) if not side else (865, 835, 865)
+        ys = (4, 238, 482) if len(players) > 2 else (110, 370)
+        for i, p in enumerate(players):
+            card = Image.new("RGBA", (390, 238), (0, 0, 0, 0))
+            d = ImageDraw.Draw(card)
+            d.rounded_rectangle((0, 0, 389, 237), 20, fill=base + (255,), outline=(255, 255, 255, 255), width=6)
+            _glass_text(card, (18, 29), team["title"], 30, 210, anchor="lm")
+            d.text((372, 29), "CAPTAIN" if i == 0 else f"PLAYER {i + 1}", font=lb_font("bold", 20),
+                   fill=(255, 220, 60, 255), anchor="rm")
+            for x, data, name in ((18, p["dpic"], p["name"]), (202, p["rpic"], p["rname"])):
+                pic = squad_cover(data, 170, 134, glow, name)
+                cut = Image.new("L", pic.size, 0)
+                ImageDraw.Draw(cut).rounded_rectangle((0, 0, 169, 133), 14, fill=255)
+                card.paste(pic, (x, 56), cut)
+                d.rounded_rectangle((x, 56, x + 169, 189), 14, outline=(255, 255, 255, 255), width=3)
+                _glass_text(card, (x + 85, 213), name, 22, 170)
+            card = card.resize((340, 208), Image.LANCZOS).rotate(tilts[i], expand=True, resample=Image.BICUBIC)
+            halo = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            halo.paste(glow + (210,), (xs[i], ys[i]), card)
+            img.alpha_composite(halo.filter(ImageFilter.GaussianBlur(14)))
+            img.alpha_composite(card, (xs[i], ys[i]))
 
-        def fx(x):
-            return W - x if side else x
+    v = [(-175, -90), (-105, -90), (-78, 15), (-45, -42), (-62, -42), (-25, -112), (12, -90), (-72, 108), (-112, 108)]
+    s = [(165, -100), (55, -100), (12, -30), (92, 8), (70, 45), (8, 45), (-8, 100), (105, 100), (152, 28),
+         (72, -12), (90, -48), (148, -48)]
+    for shape, colour in ((v, CYAN), (s, RED)):
+        points = [(W // 2 + x, H // 2 + y) for x, y in shape]
+        layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        ImageDraw.Draw(layer).polygon(points, fill=colour + (255,))
+        img.alpha_composite(layer.filter(ImageFilter.GaussianBlur(20)))
+        img.alpha_composite(layer)
+        ImageDraw.Draw(img).line(points + points[:2], fill=(255, 255, 255, 255), width=5, joint="curve")
 
-        d.polygon([(fx(40), 30), (fx(530), 30), (fx(505), 112), (fx(65), 112)], fill=(9, 12, 28, 255))
-        d.line([(fx(65), 112), (fx(505), 112)], fill=rim + (255,), width=5)
-        font, text = _fit_text(d, team["title"], "bold", 46, 400, min_size=20)
-        d.text((fx(285), 70), text, font=font, fill=(255, 215, 80, 255) if won else (255, 255, 255, 255), anchor="mm")
-        d.polygon([(fx(540), 12), (fx(700), 12), (fx(728), 122), (fx(568), 122)], fill=rim + (255,))
-        d.text((fx(634), 66), team["letter"], font=lb_font("bold", 86), fill=(255, 255, 255, 255),
-               stroke_width=3, stroke_fill=(9, 12, 28, 255), anchor="mm")
-
-        for i, p in enumerate(team["players"]):
-            y = TOP + i * (row + GAP)
-            shape = [(0, 0), (RW - TIP, 0), (RW, row // 2), (RW - TIP, row), (0, row)]
-            if side:
-                shape = [(RW - x, v) for x, v in shape]
-            half = RW // 2
-            card = Image.new("RGBA", (RW, row), (0, 0, 0, 255))
-            dpic = squad_cover(p["dpic"], half, row, light, p["name"])
-            rpic = squad_cover(p["rpic"], RW - half, row, light, p["rname"])
-            card.paste(dpic, (RW - half if side else 0, 0))        # Discord on the outside
-            card.paste(rpic, (0 if side else half, 0))             # Roblox towards the centre
-            shade = Image.new("RGBA", (RW, row), (0, 0, 0, 0))
-            sd = ImageDraw.Draw(shade)
-            band = min(56, row // 2)
-            for k in range(band):
-                sd.line((0, row - band + k, RW, row - band + k), fill=(5, 8, 22, int(235 * (k / band) ** .7)))
-            card.alpha_composite(shade)
-            cd = ImageDraw.Draw(card)
-            cd.line([(half + 12, 0), (half - 12, row)], fill=(255, 255, 255, 255), width=5)
-            for value, cx in ((p["name"], half // 2), (p["rname"], half + (RW - half) // 2)):
-                cx = RW - cx if side else cx
-                font, text = _fit_text(cd, value, "bold", 30, half - 60, min_size=16)
-                cd.text((cx, row - 24), text, font=font, fill=(255, 255, 255, 255),
-                        stroke_width=2, stroke_fill=(5, 8, 22, 255), anchor="mm")
-            if i == 0:
-                tx = RW - 126 if side else 10
-                cd.rounded_rectangle((tx, 10, tx + 116, 38), radius=8, fill=(255, 200, 40, 255))
-                cd.text((tx + 58, 24), "CAPTAIN", font=lb_font("bold", 17), fill=(30, 22, 0, 255), anchor="mm")
-            cut = Image.new("L", (RW, row), 0)
-            ImageDraw.Draw(cut).polygon(shape, fill=255)
-            d.polygon([(x0 + x + 6, y + v + 8) for x, v in shape], fill=(3, 5, 16, 255))   # drop shadow
-            img.paste(card, (x0, y), cut)
-            d = ImageDraw.Draw(img)
-            d.line([(x0 + x, y + v) for x, v in shape + shape[:1]], fill=rim + (255,), width=5, joint="curve")
-
-    cx, cy = W // 2, H // 2 + 50
-    d.ellipse((cx - 62, cy - 62, cx + 62, cy + 62), fill=(9, 12, 28, 255), outline=(255, 255, 255, 255), width=6)
-    d.text((cx, cy), "VS", font=lb_font("bold", 58), fill=(255, 190, 40, 255), anchor="mm")
-    sizes = {1: (1200, 480), 2: (1200, 540), 3: (1400, 720), 4: (1500, 810), 5: (1600, 900)}
-    img = img.convert("RGB").resize(sizes.get(n, (1600, 900)), Image.LANCZOS)
     out = io.BytesIO()
-    img.save(out, "JPEG", quality=92)
+    img.convert("RGB").save(out, "JPEG", quality=93)
     return out.getvalue()
 
 
 async def squad_banner_file(st, order=(0, 1), winner=None, compact=False):
     """The team screen as a discord.File. order = which team goes left / right."""
     caps = st.get("captains") or [None, None]
-    teams = [sorted(team, key=lambda p, c=caps[i]: p["discord_id"] != c)[:5] for i, team in enumerate(st["teams"])]
+    teams = [sorted(team, key=lambda p, c=caps[i]: p["discord_id"] != c)for i, team in enumerate(st["teams"])]
+    for i, team in enumerate(teams):   # picture: the captain plus 2 random teammates, same pick on every redraw
+        if len(team) > 3:
+            picker = random.Random(f"{st.get('channel_id')}-{st.get('number')}-{i}")
+            teams[i] = team[:1] + picker.sample(team[1:], 2)
 
     async def load(p):
         name, dpic = await discord_profile(p["discord_id"])
@@ -5065,7 +5652,7 @@ async def squad_banner_file(st, order=(0, 1), winner=None, compact=False):
     if compact:
         from PIL import Image
         with Image.open(io.BytesIO(jpg)) as image:
-            image = image.resize((image.width, round(image.height * 2 / 3)), Image.Resampling.LANCZOS)
+            image = image.resize((round(image.width * 2 / 3), round(image.height * 2 / 3)), Image.Resampling.LANCZOS)
             output = io.BytesIO()
             image.save(output, format="JPEG", quality=90, optimize=True)
             jpg = output.getvalue()
@@ -5561,8 +6148,8 @@ class SquadSizeSelect(discord.ui.Select):
     def __init__(self, state):
         size = state["size"]
         options = [discord.SelectOption(label=f"{n}v{n}", value=str(n), description=f"{n} players per team.", default=size == n)
-                   for n in (2, 3, 5)]
-        custom = size is not None and size not in (2, 3, 5)
+                   for n in (2, 3, 5, 7)]
+        custom = size is not None and size not in (2, 3, 5, 7)
         options.append(discord.SelectOption(label=f"Custom ({size}v{size})" if custom else "Custom", value="custom",
                                             description=f"Type your own team size ({SQUAD_MIN} to {SQUAD_MAX}).", default=custom))
         super().__init__(placeholder="Select the team size...", options=options)
@@ -5674,6 +6261,10 @@ class SquadModal(discord.ui.Modal):
                                              min_length=3, max_length=20)
         self.add_item(discord.ui.Label(text="Roblox Username", description="Saved so you only type it once.", component=self.username))
 
+        self.region = discord.ui.Select(placeholder="Choose a region", options=[
+            discord.SelectOption(label=f"{r} Squad Ping", value=r) for r in TRYOUT_REGIONS])
+        self.add_item(discord.ui.Label(text="Region", component=self.region))
+
         if pick == "manual":
             self.mates = discord.ui.UserSelect(placeholder=f"Select {size - 1} teammate(s)", min_values=size - 1, max_values=size - 1)
             self.add_item(discord.ui.Label(text="Your Teammates", description=f"Team A: you plus {size - 1} more player(s).", component=self.mates))
@@ -5734,7 +6325,7 @@ class SquadModal(discord.ui.Modal):
                 if u.id != host.id and not u.bot and u.id not in invited:
                     invited.append(u.id)
 
-        cfg = {"size": self.size, "pick": self.pick, "server": server, "assigned": assigned, "invited": invited}
+        cfg = {"size": self.size, "pick": self.pick, "server": server, "assigned": assigned, "invited": invited, "region": self.region.values[0]}
         await create_lobby(interaction, cfg, self.rounds)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception):
@@ -5764,13 +6355,21 @@ async def create_lobby(interaction: discord.Interaction, cfg: dict, rounds: int)
         "players": [{"discord_id": host.id, **prof}], "status": "open",
         "created": time.time(), "expires": time.time() + EXPIRY_MINUTES * 60,
     }
+    region = L["region"] = cfg["region"]
+    role = squad_ping_role(interaction.guild, region)
+    if not role:
+        try:
+            role = await interaction.guild.create_role(name=f"{region} Squad Ping", reason="Rivalz region ping")
+        except discord.HTTPException as exc:
+            print(f"Could not create the {region} squad ping role: {exc!r}")
+    L["ping_role"] = getattr(role, "id", None)
     manual = L["pick"] == "manual"
     pings = [] if manual else (cfg.get("invited") or [])          # manual rivals are invited in their DMs
     if manual:
         pings = [u for u in L["assigned"][0] if u != host.id]     # teammates are pinged in the lobby channel
     top = ("Squad Up: " + " ".join(f"<@{u}>" for u in pings) + " press **Join** to play.") if pings else None
     try:
-        msg = await chan.send(view=lobby_view(L, top_text=top))
+        msg = await send_role_ping(chan, role, users=True, view=lobby_view(L, top_text=top))
     except discord.HTTPException as exc:
         print(f"Could not post the squad lobby: {exc!r}")
         return await notice(interaction, "Request Failed", "> I could not post the lobby there. Check my Send Messages permission in the lobby channel.")
@@ -5818,6 +6417,26 @@ def late_click(error) -> bool:
 
 
 # ============================================================ bot
+class DeauthorizeConfirm(discord.ui.View):
+    """Owner confirmation: switch Rivalz off for a server and leave it. Nothing is deleted."""
+    def __init__(self, gid: int):
+        super().__init__(timeout=120)
+        self.gid = gid
+
+    @discord.ui.button(label="Deauthorize and leave", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_owner(interaction.user):
+            return await interaction.response.send_message("Owner only.", ephemeral=True)
+        await interaction.response.send_message("Deauthorized. Leaving the server now.", ephemeral=True)
+        gcfg(self.gid)["authorized"] = False
+        gcfg(self.gid)["legacy"] = False
+        store.save()
+        self.stop()
+        guild = bot.get_guild(self.gid)
+        if guild:
+            await guild.leave()
+
+
 class GuardedTree(app_commands.CommandTree):
     """Every slash command is owner only, except /ping (it works for everyone, in any server)."""
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -5863,10 +6482,14 @@ class Rivalz(commands.Bot):
         self.add_dynamic_items(ChallengeButton, TicketButton, ReopenButton, OpenGankButton, LbButton, LbPage, LbSelect, LbJump,
                                SpectateButton, LogSpectatorsButton, RemoveSpectatorButton,
                                SquadLobbyButton, SquadTicketButton, SquadInviteButton, TryoutButton,
-                               TryoutReapplyButton, SquadReopenButton, MatchSpectateButton, TicketEditButton)
+                               TryoutReapplyButton, SquadReopenButton, MatchSpectateButton, TicketEditButton,
+                               TrainingButton, TrainingReopenButton)
         self.add_view(PingPreferencesView())
         self.add_view(PanelView())   # keeps the panel working after a restart
-        await self.tree.sync()
+        if store.d.get("sync_hash") != CODE_HASH:   # sync only after an update, to avoid rate limits
+            await self.tree.sync()
+            store.d["sync_hash"] = CODE_HASH
+            store.save()
         expiry_loop.start()
 
     async def close(self):
@@ -5958,6 +6581,11 @@ class Rivalz(commands.Bot):
             store.save()
             await tryout_log(removed_tryout, "Deleted manually")
             await refresh_tryout_announce(dict(removed_tryout, status="ended", deleted=True))
+        removed_training = training_tickets().get(str(getattr(channel, "id", 0)))
+        if removed_training is not None:   # still re-openable from the log
+            key = archive_training(removed_training)
+            await training_log(removed_training, "Deleted manually", archive_key=key)
+            await refresh_training_announce(dict(removed_training, status="ended", deleted=True))
         t = store.d["tickets"].get(str(getattr(channel, "id", 0)))
         if t and t.get("ongoing_msg"):  # a ticket removed by hand: take its live card down too
             await clear_ongoing(t)
@@ -7220,6 +7848,8 @@ def next_guild_ticket_number(gid, mode):
             store.d.get("squad_archive", {}).values(),
             tryout_tickets().values(),
             store.d.get("tryout_archive", []),
+            training_tickets().values(),
+            training_archive().values(),
         ]
         previous = []
         for collection in collections:
@@ -7346,6 +7976,13 @@ async def build_guild(guild):
             chs[key] = existing.id
         else:
             await text(key, name, main, read_only, topic, move=False)
+    for key in ("training_anncs", "training_log"):
+        had = chs.get(key) and guild.get_channel(chs[key])
+        chan = await training_channel(guild, key)
+        if chan:
+            (kept if had else created).append(chan.mention)
+        else:
+            created.append(f"Could not create channel {key}")
     await text("duel_lb", "duel-leaderboard", main, read_only, "Duel leaderboard, ranked by wins.")
     # Ongoing-Ping: the channel that announces live matches + the role that gets pinged for them
     adopt_legacy_extras(guild)  # your original server keeps its existing channel and role
@@ -7400,7 +8037,7 @@ async def clear_squad_lobby(st):
 
 
 def find_spectated_match(gid, mode, number):
-    tickets = tryout_tickets().values() if mode == "tryout" else squad_tickets().values()
+    tickets = {"tryout": tryout_tickets, "training": training_tickets, "squad": squad_tickets}[mode]().values()
     return next((t for t in tickets if t["guild_id"] == gid and t["number"] == number), None)
 
 
@@ -7416,6 +8053,11 @@ def match_spectator_card(gid, mode, number):
             + (f" · {t['results'][str(p['discord_id'])]}" if str(p["discord_id"]) in t["results"] else "")
             for p in t["players"]) or "> Waiting for participants.")
         title = "Tryout"
+    elif mode == "training":
+        sections.append(f"**Region:** {t.get('region', '-')} · **Participants:** {len(t['players'])}/{TRAINING_MAX}")
+        sections.append("\n".join(f"> [{md(p['roblox_name'])}]({profile_url(p)})" for p in t["players"])
+                        or "> Waiting for participants.")
+        title = "Training"
     else:
         sections.append(f"**Format:** {squad_format(t['size'])} · **Rounds:** {rounds_text(t['rounds'])}")
         for i, team in enumerate(t["teams"]):
@@ -7428,7 +8070,7 @@ def match_spectator_card(gid, mode, number):
 
 
 class MatchSpectateButton(discord.ui.DynamicItem[discord.ui.Button],
-                         template=r"rv:watch:(?P<gid>\d+):(?P<mode>tryout|squad):(?P<num>\d+):(?P<refresh>[01])"):
+                         template=r"rv:watch:(?P<gid>\d+):(?P<mode>tryout|training|squad):(?P<num>\d+):(?P<refresh>[01])"):
     def __init__(self, gid, mode, number, refresh=False):
         self.gid, self.mode, self.number, self.refresh = int(gid), mode, int(number), refresh
         super().__init__(discord.ui.Button(label="Refresh" if refresh else "Spectate",
@@ -7451,14 +8093,15 @@ class MatchSpectateButton(discord.ui.DynamicItem[discord.ui.Button],
             await interaction.response.send_message(view=view, ephemeral=True, allowed_mentions=NO_PING)
 
 
-@bot.tree.command(name="spectate", description="View a Tryout or Squad Up scoreboard.")
+@bot.tree.command(name="spectate", description="View a Tryout, Training or Squad Up ticket.")
 @app_commands.guild_only()
 @app_commands.choices(mode=[app_commands.Choice(name="Tryout", value="tryout"),
+                            app_commands.Choice(name="Training", value="training"),
                             app_commands.Choice(name="Squad Up", value="squad")])
 async def spectate_match_cmd(interaction: discord.Interaction, mode: str, number: int):
     if not await guard(interaction, interaction.guild_id):
         return
-    if number < 1 or mode not in ("tryout", "squad"):
+    if number < 1 or mode not in ("tryout", "training", "squad"):
         return await notice(interaction, "Invalid Ticket", "> Choose a valid ticket number.")
     await interaction.response.send_message(
         view=match_spectator_card(interaction.guild_id, mode, number),
@@ -7474,10 +8117,10 @@ def ticket_edit_record(mode, cid, uid):
         t = squad_tickets().get(str(cid))
         people = [p for team in (t or {}).get("teams", []) for p in team]
     else:
-        t = tryout_tickets().get(str(cid))
+        t = (training_tickets() if mode == "training" else tryout_tickets()).get(str(cid))
         people = ([(t or {}).get("host")] + (t or {}).get("players", [])) if t else []
     player = next((p for p in people if p and p["discord_id"] == uid), None)
-    shared = mode != "tryout" or bool(t and t["host"]["discord_id"] == uid)
+    shared = mode not in ("tryout", "training") or bool(t and t["host"]["discord_id"] == uid)
     return t, player, shared
 
 
@@ -7485,7 +8128,7 @@ _TICKET_EDIT_LOCKS = {}
 
 
 class TicketEditButton(discord.ui.DynamicItem[discord.ui.Button],
-                       template=r"rv:edit:(?P<mode>duel|squad|tryout):(?P<cid>\d+)"):
+                       template=r"rv:edit:(?P<mode>duel|squad|tryout|training):(?P<cid>\d+)"):
     def __init__(self, mode, cid):
         self.mode, self.cid = mode, int(cid)
         super().__init__(discord.ui.Button(label="Edit", style=discord.ButtonStyle.secondary,
@@ -7513,10 +8156,10 @@ class TicketEditModal(discord.ui.Modal):
         if shared:
             self.server = discord.ui.TextInput(default=server_url(t.get("server")) or None,
                                                 placeholder="Roblox server link", max_length=400)
-            self.setting = discord.ui.TextInput(default=str(t["minutes"] if mode == "tryout" else t["rounds"]),
+            self.setting = discord.ui.TextInput(default=str(t["minutes"] if mode in ("tryout", "training") else t["rounds"]),
                                                  max_length=4)
             self.add_item(discord.ui.Label(text="Server Link", component=self.server))
-            self.add_item(discord.ui.Label(text="Duration (minutes)" if mode == "tryout" else "First To (rounds)",
+            self.add_item(discord.ui.Label(text="Duration (minutes)" if mode in ("tryout", "training") else "First To (rounds)",
                                            component=self.setting))
 
     async def on_submit(self, interaction):
@@ -7528,7 +8171,7 @@ class TicketEditModal(discord.ui.Modal):
             if not server:
                 return await notice(interaction, "Invalid Server Link", SERVER_HELP)
             raw = self.setting.value.strip()
-            maximum = 1440 if self.mode == "tryout" else MAX_ROUNDS
+            maximum = 1440 if self.mode in ("tryout", "training") else MAX_ROUNDS
             if not raw.isdecimal() or not 1 <= int(raw) <= maximum:
                 return await notice(interaction, "Invalid Value", f"> Enter a number from 1 to {maximum}.")
             number = int(raw)
@@ -7547,7 +8190,7 @@ class TicketEditModal(discord.ui.Modal):
                 return await notice(interaction, "Ticket Closed", "> This ticket can no longer be edited.")
             if self.shared and not shared:
                 return await notice(interaction, "Not Allowed", "> You cannot edit these settings.")
-            if self.shared and self.mode != "tryout" and any(
+            if self.shared and self.mode not in ("tryout", "training") and any(
                 score is not None and score > number for score in t.get("scores", [])
             ):
                 return await notice(interaction, "Invalid Rounds", "> Rounds cannot be below an existing score.")
@@ -7555,12 +8198,14 @@ class TicketEditModal(discord.ui.Modal):
             squad_save_profile(interaction.user.id, rb)
             if self.shared:
                 t["server"] = server
-                t["minutes" if self.mode == "tryout" else "rounds"] = number
+                t["minutes" if self.mode in ("tryout", "training") else "rounds"] = number
             store.save()
             if self.mode == "duel":
                 await refresh_ticket(t)
             elif self.mode == "tryout":
                 await refresh_tryout(t)
+            elif self.mode == "training":
+                await refresh_training(t)
             else:
                 await refresh_squad_edit_banner(t)
         await interaction.followup.send("Ticket updated.", ephemeral=True)
@@ -7615,6 +8260,12 @@ class PingPreferenceSelect(discord.ui.Select):
         if group == "region":
             options = [discord.SelectOption(label=f"{r} Tryout", value=f"region:{r}") for r in TRYOUT_REGIONS]
             label = "Choose regional Tryout alerts"
+        elif group == "sqregion":
+            options = [discord.SelectOption(label=f"{r} Squad Up", value=f"sqregion:{r}") for r in TRYOUT_REGIONS]
+            label = "Choose regional Squad Up alerts"
+        elif group == "trregion":
+            options = [discord.SelectOption(label=f"{r} Training", value=f"trregion:{r}") for r in TRYOUT_REGIONS]
+            label = "Choose regional Training alerts"
         else:
             options = [discord.SelectOption(label="Duel", value="match:duel"),
                        discord.SelectOption(label="Squad Up", value="match:spar")]
@@ -7628,6 +8279,10 @@ class PingPreferenceSelect(discord.ui.Select):
         await interaction.response.defer(ephemeral=True)
         role_names = ({f"region:{r}": f"{r} Tryout Ping" for r in TRYOUT_REGIONS}
                       if self.group == "region" else
+                      {f"sqregion:{r}": f"{r} Squad Ping" for r in TRYOUT_REGIONS}
+                      if self.group == "sqregion" else
+                      {f"trregion:{r}": f"{r} Training Ping" for r in TRYOUT_REGIONS}
+                      if self.group == "trregion" else
                       {"match:duel": "Duel Ping", "match:spar": "Squad Up Ping"})
         chosen = set(self.values) & set(role_names)
         guild = interaction.guild
@@ -7652,7 +8307,7 @@ class PingPreferenceSelect(discord.ui.Select):
         records = ping_preferences(interaction.guild_id)
         uid = str(member.id)
         current = set(records.get(uid, []))
-        prefix = "region:" if self.group == "region" else "match:"
+        prefix = f"{self.group}:"
         current = {v for v in current if not v.startswith(prefix)}
         current.update(chosen)
         records[uid] = sorted(current)
@@ -7675,6 +8330,14 @@ class PingPreferencesView(discord.ui.LayoutView):
         row = discord.ui.ActionRow()
         row.add_item(PingPreferenceSelect("region"))
         self.add_item(row)
+        self.add_item(discord.ui.TextDisplay("**Regional Squad Up alerts**"))
+        row = discord.ui.ActionRow()
+        row.add_item(PingPreferenceSelect("sqregion"))
+        self.add_item(row)
+        self.add_item(discord.ui.TextDisplay("**Regional Training alerts**"))
+        row = discord.ui.ActionRow()
+        row.add_item(PingPreferenceSelect("trregion"))
+        self.add_item(row)
 
 
 @bot.tree.command(name="pings", description="Post the notification preference panel.")
@@ -7692,6 +8355,8 @@ async def build_tryout_extras(guild, created, kept):
     except discord.HTTPException as exc:
         created.append(f"Could not create the rank roles (Discord code {exc.code})")
     names = [*(f"{region} Tryout Ping" for region in TRYOUT_REGIONS),
+             *(f"{region} Squad Ping" for region in TRYOUT_REGIONS),
+             *(f"{region} Training Ping" for region in TRYOUT_REGIONS),
              "Duel Ping", "Squad Up Ping", "Tryout Manager"]
     for name in names:
         role = discord.utils.find(lambda r: r.name.casefold() == name.casefold(), guild.roles)
@@ -7880,14 +8545,13 @@ async def build(interaction: discord.Interaction):
     await interaction.followup.send(view=build_card("Build Report", sections, accent=RED if issues else GREEN), ephemeral=True)
 
 
-@bot.tree.command(name="deauthorize", description="Owner only: delete every channel Rivalz created in this server, then leave it.")
+@bot.tree.command(name="deauthorize", description="Owner only: switch Rivalz off in this server, then leave it.")
 @app_commands.guild_only()
 async def deauthorize(interaction: discord.Interaction):
     if not is_owner(interaction.user):
         return await interaction.response.send_message("Owner only.", ephemeral=True)
     await interaction.response.send_message(
-        "This deletes every channel, category, ticket, voice channel and role Rivalz created in this server, forgets the "
-        "server's setup and removes the bot from it. Leaderboard scores are kept. Continue?",
+        "This switches Rivalz off in this server and removes the bot from it. Channels and roles stay. Continue?",
         view=DeauthorizeConfirm(interaction.guild.id), ephemeral=True)
 
 
@@ -8296,7 +8960,8 @@ def _harden_buttons():
     and any other button error gets the normal 'Something went wrong' reply."""
     for cls in (ChallengeButton, TicketButton, ReopenButton, OpenGankButton, LbButton, LbPage, LbSelect, LbJump,
                 SpectateButton, LogSpectatorsButton, RemoveSpectatorButton, SquadLobbyButton, SquadTicketButton,
-                SquadInviteButton, TryoutButton):
+                SquadInviteButton, TryoutButton,
+                TrainingButton):
         original = cls.callback
 
         async def callback(self, interaction, _original=original, _name=cls.__name__):
